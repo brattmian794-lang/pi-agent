@@ -16,7 +16,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { existsSync, realpathSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs'
 import { realpath, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, CHAT_IPC_CHANNELS, AGENT_IPC_CHANNELS, AGENT_ISLAND_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, SYSTEM_PROMPT_IPC_CHANNELS, CHAT_TOOL_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, isPromaPermissionMode, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, SCRATCH_PAD_IPC_CHANNELS, QUICK_TASK_IPC_CHANNELS, VOICE_DICTATION_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS, WINDOWS_AGENT_ISLAND_IPC_CHANNELS, TRAY_IPC_CHANNELS } from '../types'
 import type {
@@ -89,6 +89,8 @@ import type {
   PermissionResponse,
   PromaPermissionMode,
   AskUserResponse,
+  AskUserResumeRetainedInput,
+  AskUserResumeRetainedResult,
   ExitPlanModeResponse,
   SystemPromptConfig,
   SystemPrompt,
@@ -168,7 +170,9 @@ import { browserController } from './lib/browser-controller'
 import { acknowledgeTerminalOutput, closeTerminalsForSession, createTerminal, getTerminalSnapshot, killTerminal, resizeTerminal, writeTerminal } from './lib/terminal-service'
 import { getMainWindow } from './lib/main-window-store'
 import { resolveBrowserProfileKey } from './lib/browser-profile-policy'
-import { getUnstagedChanges, invalidateGitDiffCache, getFileDiff, getUntrackedContent, revertFile, getDiffContents, listWorktrees, getWorktreeChanges, getMainRepoRoot } from './lib/git-diff-service'
+import { getUnstagedChanges, invalidateGitDiffCache, getFileDiff, getUntrackedContent, revertFile, getDiffContents, listWorktrees, getWorktreeChanges, getMainRepoRoot, toGitScanProgress } from './lib/git-diff-service'
+import type { GitDiffScanProgress } from './lib/git-diff-service'
+import { getSessionTimingSnapshot } from './lib/agent-session-usage'
 import { registerPromaDirectoryPath, registerPromaFilePath } from './lib/local-file-protocol'
 import {
   authorizeDiscoveredVault,
@@ -311,7 +315,7 @@ import { getAgentBackgroundCommandDetails } from './lib/agent-service'
 import { registerBackgroundCommandIpc } from './lib/background-command-ipc'
 import { permissionService } from './lib/agent-permission-service'
 import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
-import { askUserService } from './lib/agent-ask-user-service'
+import { askUserService, buildRetainedResumeMessage } from './lib/agent-ask-user-service'
 import { exitPlanService } from './lib/agent-exit-plan-service'
 import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getConfigDir, getWorkspaceSkillsDir, getScratchPadPath } from './lib/config-paths'
 import { getCachedDefaultAppInfo, saveCachedDefaultAppInfo } from './lib/default-app-cache'
@@ -1483,7 +1487,7 @@ export function registerIpcHandlers(): void {
   // 获取未暂存的变更文件列表
   ipcMain.handle(
     IPC_CHANNELS.GET_UNSTAGED_CHANGES,
-    async (_, dirPath: string, sessionPath?: string, workspaceFilesPath?: string, extraPaths?: string[], sessionId?: string) => {
+    async (event, dirPath: string, sessionPath?: string, workspaceFilesPath?: string, extraPaths?: string[], sessionId?: string) => {
       if (!dirPath || typeof dirPath !== 'string') {
         console.warn('[IPC] git:get-unstaged-changes 收到无效的目录路径')
         return { isGitRepo: false, files: [], untrackedFiles: [], gitRootNames: [] }
@@ -1495,7 +1499,26 @@ export function registerIpcHandlers(): void {
       const allowedSessionPath = sessionPath && isPathAllowed(sessionPath, access) ? sessionPath : undefined
       const allowedWorkspaceFilesPath = workspaceFilesPath && isPathAllowed(workspaceFilesPath, access) ? workspaceFilesPath : undefined
       const allowedExtraPaths = extraPaths?.filter((p) => isPathAllowed(p, access))
-      return getUnstagedChanges(dirPath, allowedSessionPath, allowedWorkspaceFilesPath, allowedExtraPaths)
+      // 扫描进度实时推回发起请求的渲染进程：大工作区下单次扫描可能持续数秒，
+      // 只有把阶段与规模推到界面，「加载中…」才不是无信息的干等（issue #45）。
+      // 未提供 sessionId 时保持原行为（只写主进程日志），避免无主的广播事件。
+      const reportScanProgress = sessionId
+        ? (progress: GitDiffScanProgress): void => {
+            const { sender } = event
+            if (sender.isDestroyed()) return
+            sender.send(IPC_CHANNELS.GIT_SCAN_PROGRESS, {
+              sessionId,
+              progress: toGitScanProgress(progress),
+            } satisfies import('@proma/shared').GitScanProgressEvent)
+          }
+        : undefined
+      return getUnstagedChanges(
+        dirPath,
+        allowedSessionPath,
+        allowedWorkspaceFilesPath,
+        allowedExtraPaths,
+        reportScanProgress,
+      )
     }
   )
 
@@ -3858,6 +3881,67 @@ export function registerIpcHandlers(): void {
     }
   )
 
+  // 从已保留（超时/中断/取消）的提问继续回答。
+  //
+  // 超时/中断后原工具调用已经终结，「继续」不可能复活同一个 Promise；这里把原问题、
+  // 选项与用户补答编译成一条明确的新用户消息，交给既有 emit/queue 入口起一轮运行，
+  // 既不自动重复提问，也不留下一个无消费者的 service Promise。
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.ASK_USER_RESUME_RETAINED,
+    async (event, input: AskUserResumeRetainedInput): Promise<AskUserResumeRetainedResult> => {
+      const retained = askUserService
+        .getRetainedRequests()
+        .find((state) => state.requestId === input.requestId)
+
+      if (!retained) {
+        return { ok: false, reason: 'not_found', message: '这条提问已不存在或已被清理，无法继续回答。' }
+      }
+      if (retained.outcome === 'answered') {
+        return { ok: false, reason: 'already_answered', message: '这条提问已经回答过了，无需再次提交。' }
+      }
+
+      const meta = getAgentSessionMeta(retained.sessionId)
+      const channelId = input.channelId ?? meta?.channelId
+      if (!channelId) {
+        return {
+          ok: false,
+          reason: 'missing_channel',
+          message: '当前会话没有可用的模型渠道，请先在会话设置里选择渠道后再继续回答。',
+        }
+      }
+
+      const userMessage = buildRetainedResumeMessage(retained, input.answers)
+      let disposition: AskUserResumeRetainedResult['disposition']
+      try {
+        const result = await submitOrEnqueueAgentMessage({
+          queueMessageId: randomUUID(),
+          sessionId: retained.sessionId,
+          userMessage,
+          rawUserMessage: userMessage,
+          channelId,
+          modelId: input.modelId ?? meta?.modelId,
+          workspaceId: input.workspaceId ?? meta?.workspaceId,
+          dispatch: 'now',
+        }, event.sender)
+        disposition = result.disposition
+      } catch (error) {
+        console.warn('[IPC] 续答投递失败:', error)
+        return {
+          ok: false,
+          message: '继续回答的消息没有送达运行时，已保留原问题，请稍后重试。',
+        }
+      }
+
+      // 只有真正交给运行时之后才丢弃保留上下文，避免投递失败后用户无处继续。
+      askUserService.clearRetainedRequest(retained.requestId)
+      event.sender.send(AGENT_IPC_CHANNELS.STREAM_EVENT, {
+        sessionId: retained.sessionId,
+        payload: { kind: 'proma_event', event: { type: 'ask_user_resolved', requestId: retained.requestId } },
+      })
+      return { ok: true, disposition }
+    }
+  )
+
   // ===== ExitPlanMode 计划审批 =====
 
   // 响应 ExitPlanMode 请求
@@ -3905,8 +3989,28 @@ export function registerIpcHandlers(): void {
       return {
         permissions: permissionService.getPendingRequests(),
         askUsers: askUserService.getPendingRequests(),
+        // 等待计时只能由主进程给出权威值（含已等待/剩余），renderer 重载后据此续算。
+        askUserWaitings: askUserService.getWaitingStates(),
+        // 已终结但保留上下文的提问：用户可在 UI 主动「继续回答」，不自动重问。
+        retainedAskUsers: askUserService
+          .getRetainedRequests()
+          .filter((state) => state.outcome !== 'answered'),
         exitPlans: exitPlanService.getPendingRequests(),
       }
+    }
+  )
+
+  // ===== 会话耗时统计（issue #43） =====
+
+  // 读取指定会话的分口径耗时统计：主口径是 Agent 活跃执行时间，
+  // 其余口径分别标注已知/估算/不可用原因，绝不把自然时长当成执行耗时。
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.GET_SESSION_TIMING,
+    async (_, sessionId: string): Promise<import('@proma/shared').SessionTimingSnapshot> => {
+      if (!sessionId || typeof sessionId !== 'string') {
+        return { sessionId: sessionId ?? '', status: 'error', reason: '缺少会话 ID' }
+      }
+      return getSessionTimingSnapshot(sessionId)
     }
   )
 

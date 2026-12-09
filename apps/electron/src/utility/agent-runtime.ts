@@ -42,6 +42,8 @@ type ActiveQuery = {
 }
 
 const bootId = randomUUID()
+/** 关闭前等待 abort 触发的子进程树终止落地的宽限期。 */
+const RUNTIME_SHUTDOWN_GRACE_MS = 2_000
 let runtimePort: MessagePortLike | undefined
 let status: AgentRuntimeState['status'] = 'starting'
 let activeQuery: ActiveQuery | undefined
@@ -179,6 +181,7 @@ function handleQueryStart(request: RuntimeRequest): void {
       start: (input: unknown) => requestParent(AGENT_RUNTIME_METHODS.CAPABILITY_BACKGROUND_COMMAND, { queryId, sessionId, action: 'start', input }),
       list: () => requestParent(AGENT_RUNTIME_METHODS.CAPABILITY_BACKGROUND_COMMAND, { queryId, sessionId, action: 'list' }),
       output: (commandId: string) => requestParent(AGENT_RUNTIME_METHODS.CAPABILITY_BACKGROUND_COMMAND, { queryId, sessionId, action: 'output', input: { commandId } }),
+      run: (commandId: string) => requestParent(AGENT_RUNTIME_METHODS.CAPABILITY_BACKGROUND_COMMAND, { queryId, sessionId, action: 'run', input: { commandId } }),
     },
     canUseTool: (toolName: string, toolInput: Record<string, unknown>, options: Record<string, unknown>) => requestParent(
       AGENT_RUNTIME_METHODS.CAPABILITY_CAN_USE_TOOL,
@@ -306,6 +309,7 @@ async function handleSetPermissionMode(request: RuntimeRequest): Promise<void> {
 
 async function handleShutdown(request: RuntimeRequest): Promise<void> {
   status = 'stopping'
+  // abort 会为残留工具调用补写终态 toolResult，并终止前台子进程树（Job Object / 进程组）。
   if (activeQuery) piAdapter.abort(activeQuery.sessionId)
   piAdapter.dispose()
   for (const pending of parentRequests.values()) {
@@ -315,11 +319,13 @@ async function handleShutdown(request: RuntimeRequest): Promise<void> {
   parentRequests.clear()
   emitState()
   respond(request, { accepted: true })
+  // 不能在 abort 的终止动作落地前 process.exit：进程组 kill 与 taskkill 都还在途中，
+  // 立即退出会让子树脱离监督并残留。给终止动作一个明确的宽限期。
   setTimeout(() => {
     status = 'stopped'
     runtimePort?.close()
     process.exit(0)
-  }, 0)
+  }, RUNTIME_SHUTDOWN_GRACE_MS)
 }
 
 function requestParent<Result = unknown>(

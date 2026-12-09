@@ -5,29 +5,134 @@
  * 而不是让模型只看到一段异常文本；真实的失败（页面已关闭等）仍要照旧抛出。
  */
 import { afterAll, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
 import { BrowserCdpTimeoutError } from '../browser-cdp'
 
-// electron 只为让桥接模块的传递依赖可加载；本测试不触达真实浏览器与主进程。
+// Bun 的 mock.module 是进程级全局注册：同一进程里先注册的 electron 桩会决定后续所有测试文件
+// 看到的导出形状，桩里少一个命名导出，别的文件就在加载时报
+// `SyntaxError: Export named 'X' not found in module ...electron/index.js`
+// （真实 electron 只导出一个可执行文件路径字符串，没有任何命名导出）。
+// 因此这里的桩必须覆盖主进程用到的**全部** electron 导出，并与
+// ../agent-session-manager.test.ts 中的同名桩保持逐字一致，否则两种文件顺序会给出不同结果。
 mock.module('electron', () => ({
-  app: { getPath: () => '/tmp', getVersion: () => '0.0.0', getAppPath: () => '/tmp', isPackaged: false, whenReady: async () => undefined, on: () => undefined },
-  BrowserWindow: class {},
-  WebContentsView: class {},
-  MessageChannelMain: class {},
-  Notification: class {},
-  session: { fromPartition: () => ({}) },
-  net: { fetch: async () => ({}) },
-  shell: { openExternal: async () => undefined, openPath: async () => '' },
-  ipcMain: { handle: () => undefined, on: () => undefined, removeHandler: () => undefined },
-  safeStorage: { isEncryptionAvailable: () => false, encryptString: () => Buffer.from(''), decryptString: () => '' },
-  clipboard: { readText: () => '', writeText: () => undefined },
-  screen: { getPrimaryDisplay: () => ({ id: 1, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 } }) },
-  dialog: {},
-  nativeTheme: { on: () => undefined, shouldUseDarkColors: false },
-  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
-  powerMonitor: { on: () => undefined },
-  globalShortcut: { register: () => true, unregisterAll: () => undefined },
-  utilityProcess: { fork: () => ({}) },
+  app: {
+    isPackaged: true,
+    getPath: () => join(process.env.HOME ?? homedir(), 'Library', 'Application Support'),
+    getVersion: () => '0.0.0',
+    getAppPath: () => process.cwd(),
+    getName: () => 'proma',
+    whenReady: async () => undefined,
+    isReady: () => true,
+    on: () => undefined,
+    off: () => undefined,
+    once: () => undefined,
+    quit: () => undefined,
+    getLocale: () => 'zh-CN',
+    requestSingleInstanceLock: () => true,
+  },
+  BrowserWindow: class {
+    static getAllWindows() {
+      return []
+    }
+    static fromWebContents() {
+      return null
+    }
+    static fromId() {
+      return null
+    }
+  },
+  WebContentsView: class {
+    setBounds() {}
+    setBackgroundColor() {}
+  },
+  MessageChannelMain: class {
+    port1 = { on: () => undefined, start: () => undefined, postMessage: () => undefined, close: () => undefined }
+    port2 = { on: () => undefined, start: () => undefined, postMessage: () => undefined, close: () => undefined }
+  },
+  utilityProcess: { fork: () => ({ on: () => undefined, postMessage: () => undefined, kill: () => undefined }) },
+  Notification: class {
+    static isSupported() {
+      return false
+    }
+    show() {}
+    on() {}
+    close() {}
+  },
+  session: {
+    defaultSession: {},
+    fromPartition: () => ({ on: () => undefined, setPermissionRequestHandler: () => undefined }),
+    on: () => undefined,
+  },
+  net: {
+    fetch: async () => ({ ok: false, status: 0, text: async () => '' }),
+    request: () => ({ on: () => undefined, end: () => undefined }),
+  },
+  protocol: {
+    handle: () => undefined,
+    unhandle: () => undefined,
+    registerFileProtocol: () => undefined,
+    isProtocolHandled: () => false,
+  },
+  ipcMain: {
+    handle: () => undefined,
+    handleOnce: () => undefined,
+    on: () => undefined,
+    once: () => undefined,
+    removeHandler: () => undefined,
+    removeAllListeners: () => undefined,
+  },
+  shell: {
+    openExternal: async () => undefined,
+    openPath: async () => '',
+    showItemInFolder: () => undefined,
+    trashItem: async () => undefined,
+  },
+  clipboard: {
+    readText: () => '',
+    writeText: () => undefined,
+    readImage: () => ({}),
+    writeImage: () => undefined,
+    has: () => false,
+    clear: () => undefined,
+  },
+  safeStorage: {
+    isEncryptionAvailable: () => false,
+    encryptString: (value: string) => Buffer.from(value),
+    decryptString: (value: Buffer) => value.toString('utf-8'),
+  },
+  screen: {
+    getPrimaryDisplay: () => ({ id: 1, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 } }),
+    getAllDisplays: () => [],
+    getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+    on: () => undefined,
+  },
+  dialog: {
+    showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+    showSaveDialog: async () => ({ canceled: true }),
+    showMessageBox: async () => ({ response: 0 }),
+    showErrorBox: () => undefined,
+  },
+  nativeImage: { createFromPath: () => ({}), createFromBuffer: () => ({}), createEmpty: () => ({}) },
+  nativeTheme: { on: () => undefined, shouldUseDarkColors: false, themeSource: 'system' },
+  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined, getApplicationMenu: () => null },
+  powerMonitor: { on: () => undefined, getSystemIdleState: () => 'active', getSystemIdleTime: () => 0 },
+  powerSaveBlocker: { start: () => 1, stop: () => undefined, isStarted: () => false },
+  globalShortcut: {
+    register: () => true,
+    registerAll: () => undefined,
+    unregister: () => undefined,
+    unregisterAll: () => undefined,
+    isRegistered: () => false,
+  },
+  systemPreferences: { getMediaAccessStatus: () => 'granted', askForMediaAccess: async () => true },
+  Tray: class {
+    setToolTip() {}
+    setContextMenu() {}
+    on() {}
+    destroy() {}
+  },
 }))
 
 const TIMEOUT_METHOD = 'Accessibility.getFullAXTree'

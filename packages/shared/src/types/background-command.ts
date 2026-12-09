@@ -3,6 +3,14 @@ export type AgentBackgroundCommandStatus =
   | 'starting' | 'running' | 'stopping' | 'stop_failed'
   | 'stopped' | 'exited' | 'failed' | 'interrupted'
 
+/**
+ * 后台命令承载的验证档位，与 Agent 行为指引中的三档一致：
+ * `changed` = 只跑受影响测试（test:changed）；`targeted` = 受影响包/模块测试集（test:targeted）；
+ * `full` = 全量回归（test:full，需用户单独确认）。
+ * 带上档位后，诊断记录才能区分「受影响测试」与「全量回归」的耗时和退出码。
+ */
+export type AgentBackgroundVerificationTier = 'changed' | 'targeted' | 'full'
+
 export interface AgentBackgroundCommand {
   id: string
   sessionId: string
@@ -10,6 +18,8 @@ export interface AgentBackgroundCommand {
   cwd: string
   startedAt: number
   status: AgentBackgroundCommandStatus
+  /** 该命令承载的验证档位；非验证类命令不设置。 */
+  verificationTier?: AgentBackgroundVerificationTier
   pid?: number
   endedAt?: number
   exitCode?: number | null
@@ -19,6 +29,8 @@ export interface AgentBackgroundCommand {
 export interface AgentBackgroundCommandStartInput {
   command: string
   cwd: string
+  /** 验证档位；缺省表示普通命令，不参与验证分层统计。 */
+  verificationTier?: AgentBackgroundVerificationTier
 }
 
 export interface AgentBackgroundCommandStopResult {

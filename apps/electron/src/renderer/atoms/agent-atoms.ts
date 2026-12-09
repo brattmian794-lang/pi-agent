@@ -9,8 +9,8 @@ import { atom } from 'jotai'
 import type { Getter } from 'jotai'
 import { atomWithStorage, selectAtom } from 'jotai/utils'
 import { atomFamily } from 'jotai-family'
-import type { AgentSessionMeta, AgentEvent, AgentWorkspace, AgentPendingFile, RetryAttempt, PromaPermissionMode, PermissionRequest, AskUserRequest, ExitPlanModeRequest, ThinkingConfig, AgentEffort, SDKMessage, UnstagedChangesResult, AgentBackgroundCommand } from '@proma/shared'
-import { PROMA_DEFAULT_PERMISSION_MODE } from '@proma/shared'
+import type { AgentSessionMeta, AgentEvent, AgentWorkspace, AgentPendingFile, RetryAttempt, PromaPermissionMode, PermissionRequest, AskUserRequest, AskUserTerminalState, AskUserWaitingState, ExitPlanModeRequest, ThinkingConfig, AgentEffort, SDKMessage, UnstagedChangesResult, AgentBackgroundCommand } from '@proma/shared'
+import { PROMA_DEFAULT_PERMISSION_MODE, ASK_USER_QUESTION_DEFAULT_TIMEOUT_MS, ASK_USER_QUESTION_WAITING_MESSAGE } from '@proma/shared'
 import { calculateDockBadgeCount, countPendingRequests } from '@/lib/dock-badge-count'
 import type { AgentQueuedMessage } from '@/lib/agent-message-queue'
 import type { SessionFileChange } from '@/lib/session-file-changes'
@@ -1070,6 +1070,87 @@ export interface AskUserRequestDraft {
 
 /** 待提交 AskUser 草稿 Map — 以 requestId 为 key，切换预览/会话时保留填写进度 */
 export const askUserDraftsAtom = atom<Map<string, AskUserRequestDraft>>(new Map())
+
+/** AskUser 等待计时条目 — 起点来自主进程快照，本地每秒续算已等待/剩余 */
+export interface AskUserWaitingEntry {
+  /** 主进程给出的等待上限、已等待与剩余时长 */
+  state: AskUserWaitingState
+  /** 等待起点（now - waitedMs），用于每秒续算已等待时长 */
+  startedAt: number
+}
+
+/** 等待中的 AskUser 计时 Map — 以 requestId 为 key */
+export const askUserWaitingEntriesAtom = atom<Map<string, AskUserWaitingEntry>>(new Map())
+
+/** 已保留（超时/中断/取消/会话结束）可继续回答的提问 Map — 以 sessionId 为 key */
+export const retainedAskUserRequestsAtom = atom<Map<string, readonly AskUserTerminalState[]>>(new Map())
+
+/**
+ * 合并快照/事件带来的等待计时。
+ *
+ * 去重：已 resolved 的请求与已有计时的请求都不重复插入，避免「刷新恢复 + 实时事件」
+ * 双写导致已等待时长跳变。主进程缺失等待快照时以当前时刻为起点，绝不臆造时长。
+ */
+export function mergeAskUserWaitingEntries(
+  current: Map<string, AskUserWaitingEntry>,
+  requests: readonly AskUserRequest[],
+  waitings: readonly AskUserWaitingState[] | undefined,
+  resolvedRequestIds: ReadonlySet<string>,
+  now: number,
+): Map<string, AskUserWaitingEntry> {
+  const waitingById = new Map((waitings ?? []).map((waiting) => [waiting.requestId, waiting]))
+  let next: Map<string, AskUserWaitingEntry> | null = null
+
+  for (const request of requests) {
+    if (resolvedRequestIds.has(request.requestId)) continue
+    if ((next ?? current).has(request.requestId)) continue
+    const waiting = waitingById.get(request.requestId)
+    const timeoutMs = waiting?.timeoutMs ?? request.timeoutMs ?? ASK_USER_QUESTION_DEFAULT_TIMEOUT_MS
+    next ??= new Map(current)
+    next.set(request.requestId, {
+      state: waiting ?? {
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        message: ASK_USER_QUESTION_WAITING_MESSAGE,
+        waitedMs: 0,
+        remainingMs: timeoutMs,
+        timeoutMs,
+        questions: request.questions,
+      },
+      startedAt: waiting ? now - waiting.waitedMs : now,
+    })
+  }
+
+  return next ?? current
+}
+
+/**
+ * 把「已保留可继续回答」的提问按会话分组。
+ *
+ * 已回答的不进保留列表；同会话覆盖为最新快照，避免刷新后出现重复入口。
+ */
+export function mergeRetainedAskUserRequests(
+  retained: readonly AskUserTerminalState[],
+): Map<string, readonly AskUserTerminalState[]> {
+  const grouped = new Map<string, readonly AskUserTerminalState[]>()
+  for (const state of retained) {
+    if (state.outcome === 'answered') continue
+    const list = grouped.get(state.sessionId)
+    grouped.set(state.sessionId, list ? [...list, state] : [state])
+  }
+  return grouped
+}
+
+/** 把已保留终态还原成可渲染的 AskUser 请求（保留原问题、选项与等待上限）。 */
+export function toRetainedAskUserRequest(state: AskUserTerminalState): AskUserRequest {
+  return {
+    requestId: state.requestId,
+    sessionId: state.sessionId,
+    questions: state.questions,
+    toolInput: state.toolInput,
+    timeoutMs: state.timeoutMs,
+  }
+}
 
 type AskUserRequestsUpdate = readonly AskUserRequest[] | ((prev: readonly AskUserRequest[]) => readonly AskUserRequest[])
 

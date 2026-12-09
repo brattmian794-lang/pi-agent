@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { getUnstagedChanges, invalidateGitDiffCache } from './git-diff-service'
+import type { GitDiffScanProgress } from './git-diff-service'
 
 let repoPath = ''
 
@@ -96,5 +97,58 @@ describe('git diff scan cache', () => {
       invalidateGitDiffCache(secondRepo)
       rmSync(secondRepo, { recursive: true, force: true })
     }
+  })
+})
+
+describe('git diff 扫描进度与文件规模', () => {
+  test('正常路径：上报文件规模、耗时与未追踪计数进度', async () => {
+    for (let index = 0; index < 5; index += 1) {
+      writeFileSync(join(repoPath, `untracked-${index}.txt`), 'a\nb\n')
+    }
+
+    const records: GitDiffScanProgress[] = []
+    const result = await getUnstagedChanges(repoPath, undefined, undefined, undefined, (progress) => {
+      records.push(progress)
+    })
+
+    expect(result.untrackedFiles).toHaveLength(5)
+    expect(result.untrackedFiles.every((file) => file.additions === 2)).toBe(true)
+
+    const scanRecords = records.filter((record) => record.phase === 'scan')
+    expect(scanRecords).toHaveLength(1)
+    expect(scanRecords[0]!.changedFiles).toBe(0)
+    expect(scanRecords[0]!.untrackedFiles).toBe(5)
+    expect(typeof scanRecords[0]!.durationMs).toBe('number')
+    // gitRoot 经 normalizeGitRoot 归一化为 POSIX 分隔符，比较时统一斜杠。
+    expect(scanRecords[0]!.gitRoot.replaceAll('\\', '/')).toBe(repoPath.replaceAll('\\', '/'))
+
+    const untrackedRecords = records.filter((record) => record.phase === 'untracked')
+    expect(untrackedRecords.map((record) => record.processedUntrackedFiles)).toEqual([5])
+  })
+
+  test('边界：未追踪文件很多时按批次上报进度，收尾再上报一次完整进度', async () => {
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(repoPath, `bulk-${index}.txt`), 'x\n')
+    }
+
+    const processed: number[] = []
+    await getUnstagedChanges(repoPath, undefined, undefined, undefined, (progress) => {
+      if (progress.phase === 'untracked') processed.push(progress.processedUntrackedFiles ?? -1)
+    })
+
+    // 批次阈值 50：只有跨过阈值和收尾各上报一次，不会按文件逐个刷屏。
+    expect(processed).toEqual([50, 60])
+  })
+
+  test('边界：命中扫描缓存时不再重复上报，避免日志被刷新刷屏', async () => {
+    writeFileSync(join(repoPath, 'untracked.txt'), 'a\n')
+
+    const first: GitDiffScanProgress[] = []
+    await getUnstagedChanges(repoPath, undefined, undefined, undefined, (progress) => first.push(progress))
+    expect(first.length).toBeGreaterThan(0)
+
+    const second: GitDiffScanProgress[] = []
+    await getUnstagedChanges(repoPath, undefined, undefined, undefined, (progress) => second.push(progress))
+    expect(second).toEqual([])
   })
 })

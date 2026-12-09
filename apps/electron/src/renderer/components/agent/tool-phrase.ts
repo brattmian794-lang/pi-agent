@@ -332,10 +332,11 @@ export function getToolPhrase(toolName: string, input: Record<string, unknown>):
       if (Array.isArray(questions) && questions.length > 0) {
         const first = questions[0] as Record<string, unknown>
         if (typeof first.question === 'string') {
-          return phrase(`询问 ${truncate(first.question, 60)}`)
+          // 这是「等你回答」而不是模型在执行：文案必须写明等待主体，避免误读成进行中的工具调用。
+          return phrase(`等待你回答：${truncate(first.question, 60)}`)
         }
       }
-      return phrase('等待用户输入')
+      return phrase('等待用户回答')
     }
 
     case 'REPL': {

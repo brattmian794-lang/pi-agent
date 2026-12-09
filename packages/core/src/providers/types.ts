@@ -186,6 +186,37 @@ export type StreamEvent =
 /** 流式事件回调函数 */
 export type StreamEventCallback = (event: StreamEvent) => void
 
+// ===== 模型网关后端故障诊断（#39）=====
+
+/**
+ * 错误类别标识。
+ *
+ * - `gateway_backend_unavailable`：模型网关自身后端（PostgreSQL 链路：DNS / TCP / TLS / 查询）
+ *   不可用，与「上游模型服务繁忙」根因不同，客户端无法自行修复。
+ * - `upstream_error`：普通上游错误（含普通 500），保留原有语义。
+ */
+export type GatewayErrorCategory = 'gateway_backend_unavailable' | 'upstream_error'
+
+/**
+ * 一次上游请求失败的网关侧诊断信息。
+ *
+ * 供 Chat 路径（sse-reader）与 Agent 路径共用：保留上游 request ID、错误类别与
+ * 已重试次数，使这些信息能出现在用户可见的诊断详情里。
+ *
+ * requestId 只在上游显式返回（响应头 `x-request-id` 或响应体字段）时填写，
+ * 缺失时保持 undefined —— 客户端不做任何推断或编造。
+ */
+export interface GatewayErrorDiagnostics {
+  /** 错误类别 */
+  category: GatewayErrorCategory
+  /** 上游显式返回的 request ID；上游未返回时为 undefined */
+  requestId?: string
+  /** 已发生的重试次数（1-based，含本次失败的那次请求；0 表示首次请求即失败） */
+  attempt?: number
+  /** 建议的退避等待毫秒数（由调用方的上限退避策略计算） */
+  retryDelayMs?: number
+}
+
 // ===== HTTP 请求 =====
 
 /** 构建好的 HTTP 请求配置（用于 fetch） */

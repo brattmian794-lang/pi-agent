@@ -215,6 +215,7 @@ export class PiUtilityAdapter {
       }
       if (payload.action === 'list') return this.backgroundCommands.list(pending.sessionId)
       if (payload.action === 'output' && typeof data.commandId === 'string') return this.backgroundCommands.details(pending.sessionId, data.commandId)
+      if (payload.action === 'run' && typeof data.commandId === 'string') return this.backgroundCommands.run(pending.sessionId, data.commandId)
       throw new Error('不支持的后台命令操作')
     }
     if (request.method === AGENT_RUNTIME_METHODS.CAPABILITY_CAN_USE_TOOL) {

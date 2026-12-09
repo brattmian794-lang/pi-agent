@@ -6,8 +6,8 @@
  */
 
 import * as React from 'react'
-import { useAtom, useSetAtom } from 'jotai'
-import { Send, X } from 'lucide-react'
+import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import { Clock, Send, X } from 'lucide-react'
 import Markdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Button } from '@/components/ui/button'
@@ -24,12 +24,36 @@ import {
   allPendingAskUserRequestsAtom,
   agentStreamingStatesAtom,
   askUserDraftsAtom,
+  askUserWaitingEntriesAtom,
+  retainedAskUserRequestsAtom,
+  toRetainedAskUserRequest,
   type AskUserQuestionDraft,
   type AskUserRequestDraft,
 } from '@/atoms/agent-atoms'
-import type { AskUserQuestion } from '@proma/shared'
+import type { AskUserQuestion, AskUserTerminalState } from '@proma/shared'
+import { ASK_USER_OUTCOME_LABELS } from '@proma/shared'
 
 const EMPTY_ANSWER: AskUserQuestionDraft = { selected: [], customText: '', showCustom: false }
+
+/** 把等待时长格式化成「X 分 Y 秒」/「Y 秒」，供等待计时与测试复用。 */
+export function formatAskUserWait(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return minutes === 0 ? `${seconds} 秒` : `${minutes} 分 ${seconds} 秒`
+}
+
+/** 等待说明：同时给出已等待与剩余；没有等待上限时只给已等待，绝不编造剩余。 */
+export function describeAskUserWaiting(waitedMs: number, timeoutMs: number | undefined): string {
+  const waited = formatAskUserWait(waitedMs)
+  if (!timeoutMs || timeoutMs <= 0) return `已等待 ${waited}`
+  return `已等待 ${waited} · 剩余 ${formatAskUserWait(Math.max(0, timeoutMs - waitedMs))}`
+}
+
+/** 已保留提问的「继续回答」提示：把终态说清楚，避免与仍在等待的状态混淆。 */
+export function describeRetainedAskUser(state: AskUserTerminalState): string {
+  return `${ASK_USER_OUTCOME_LABELS[state.outcome]}（已等待 ${formatAskUserWait(state.waitedMs)}）· 填写后可继续回答`
+}
 
 const PREVIEW_REMARK_PLUGINS = [remarkGfm]
 
@@ -46,11 +70,37 @@ interface AskUserBannerProps {
 export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactElement | null {
   const [allRequests, setAllRequests] = useAtom(allPendingAskUserRequestsAtom)
   const [drafts, setDrafts] = useAtom(askUserDraftsAtom)
+  const [retained, setRetained] = useAtom(retainedAskUserRequestsAtom)
+  const waitingEntries = useAtomValue(askUserWaitingEntriesAtom)
   const setStreamingStates = useSetAtom(agentStreamingStatesAtom)
   const requests = allRequests.get(sessionId) ?? []
+  const retainedStates = retained.get(sessionId) ?? []
   const [submitting, setSubmitting] = React.useState(false)
+  const [errorMessage, setErrorMessage] = React.useState<string | null>(null)
 
-  const request = requests[0] ?? null
+  // 优先展示仍在等待的提问；没有等待中的提问时，才展示可「继续回答」的已保留提问。
+  const pendingRequest = requests[0] ?? null
+  const retainedState = pendingRequest ? null : (retainedStates[0] ?? null)
+  const request = pendingRequest ?? (retainedState ? toRetainedAskUserRequest(retainedState) : null)
+  const isRetained = pendingRequest === null && retainedState !== null
+  const waitingEntry = pendingRequest ? waitingEntries.get(pendingRequest.requestId) : undefined
+  const waitingTimeoutMs = waitingEntry?.state.timeoutMs ?? request?.timeoutMs
+  const [now, setNow] = React.useState<number>(() => Date.now())
+
+  // 每秒推进等待计时；只在等待中的提问发生变化时重建定时器。
+  React.useEffect(() => {
+    if (!waitingEntry) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [waitingEntry?.state.requestId])
+
+  const waitedMs = waitingEntry ? Math.max(waitingEntry.state.waitedMs, now - waitingEntry.startedAt) : 0
+  const waitDescription = retainedState
+    ? describeRetainedAskUser(retainedState)
+    : waitingEntry
+      ? describeAskUserWaiting(waitedMs, waitingTimeoutMs)
+      : null
   const questions = request?.questions ?? []
   const requestDraft = request ? drafts.get(request.requestId) : undefined
   const activeTab = questions.length > 0
@@ -143,6 +193,23 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
 
   /** 关闭问题 & 终止 Agent */
   const handleDismiss = (): void => {
+    // 已保留的提问背后没有运行中的 Agent：只收起入口，不能误终止会话。
+    if (isRetained) {
+      if (retainedState) {
+        setRetained((prev) => {
+          const map = new Map(prev)
+          const remaining = (map.get(sessionId) ?? []).filter(
+            (state) => state.requestId !== retainedState.requestId,
+          )
+          if (remaining.length === 0) map.delete(sessionId)
+          else map.set(sessionId, remaining)
+          return map
+        })
+        clearDrafts([retainedState.requestId])
+      }
+      return
+    }
+
     // 立即标记 streaming 停止，避免 UI 残留
     setStreamingStates((prev) => {
       const current = prev.get(sessionId)
@@ -154,7 +221,7 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
       })
       return map
     })
-    // 清除当前 session 所有待处理的 AskUser 请求
+    // 清除当前 session 所有待处理的 AskUser 请求与等待计时
     setAllRequests((prev) => {
       const map = new Map(prev)
       map.delete(sessionId)
@@ -233,6 +300,7 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
   const handleSubmit = async (): Promise<void> => {
     if (submitting) return
     setSubmitting(true)
+    setErrorMessage(null)
     try {
       const answersRecord: Record<string, string> = {}
       for (let i = 0; i < questions.length; i++) {
@@ -246,6 +314,30 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
           answersRecord[key] = answer.selected.join(', ')
         }
       }
+
+      if (isRetained) {
+        // 已保留的提问：把原问题与本次补答带入一次新运行，由主进程给出投递结果。
+        const result = await window.electronAPI.resumeAskUserRetained({
+          requestId: request.requestId,
+          answers: answersRecord,
+        })
+        if (!result.ok) {
+          setErrorMessage(result.message ?? '继续回答没有生效，保留的问题仍在，可稍后重试。')
+          return
+        }
+        setRetained((prev) => {
+          const map = new Map(prev)
+          const remaining = (map.get(sessionId) ?? []).filter(
+            (state) => state.requestId !== request.requestId,
+          )
+          if (remaining.length === 0) map.delete(sessionId)
+          else map.set(sessionId, remaining)
+          return map
+        })
+        clearDrafts([request.requestId])
+        return
+      }
+
       await window.electronAPI.respondAskUser({ requestId: request.requestId, answers: answersRecord })
       setAllRequests((prev) => {
         const map = new Map(prev)
@@ -258,6 +350,7 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
       clearDrafts([request.requestId])
     } catch (error) {
       console.error('[AskUserBanner] 响应失败:', error)
+      setErrorMessage('提交没有成功，请重试。')
     } finally {
       setSubmitting(false)
     }
@@ -282,7 +375,9 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
       {/* 头部 + Tab 栏 */}
       <div className="px-4 pt-3 pb-2">
         <div className="flex items-center justify-between mb-2">
-          <span className="text-sm font-medium text-foreground">pi-agent Agent 需要你的输入</span>
+          <span className="text-sm font-medium text-foreground">
+            {isRetained ? '已保留的问题，可以继续回答' : '正在等待用户回答'}
+          </span>
           <div className="flex items-center gap-1.5">
             {requests.length > 1 && (
               <span className="text-xs text-muted-foreground">(+{requests.length - 1})</span>
@@ -291,12 +386,24 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
               type="button"
               className="size-5 flex items-center justify-center rounded-md text-muted-foreground/50 hover:text-foreground hover:bg-muted/60 transition-colors"
               onClick={handleDismiss}
-              title="关闭并终止 Agent"
+              title={isRetained ? '收起继续回答入口' : '关闭并终止 Agent'}
             >
               <X className="size-3.5" />
             </button>
           </div>
         </div>
+
+        {/* 等待/保留计时：已等待与剩余时长由主进程快照起算，不硬编码 */}
+        {waitDescription && (
+          <div className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Clock className="size-3 shrink-0" />
+            <span>{waitDescription}</span>
+          </div>
+        )}
+
+        {errorMessage && (
+          <div className="mb-2 text-xs text-destructive">{errorMessage}</div>
+        )}
 
         {/* Tab 栏（多问题时显示） */}
         {questions.length > 1 && (
@@ -360,7 +467,7 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
       {/* 底部 */}
       <div className="flex items-center justify-end gap-1.5 px-4 pb-3">
         <span className="text-[10px] text-muted-foreground/40 mr-auto">
-          ↑↓ 选择 · Enter {isLastTab ? '确认' : '下一个'}
+          ↑↓ 选择 · Enter {isLastTab ? (isRetained ? '继续回答' : '确认') : '下一个'}
         </span>
         {isLastTab && (
           <Button
@@ -371,7 +478,7 @@ export function AskUserBanner({ sessionId }: AskUserBannerProps): React.ReactEle
             className="h-7 px-3 text-xs"
           >
             <Send className="size-3 mr-1" />
-            确认
+            {isRetained ? '继续回答' : '确认'}
           </Button>
         )}
       </div>

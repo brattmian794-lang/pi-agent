@@ -6,10 +6,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import type { Dispatcher } from 'undici'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, createWriteStream } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import type {
   AgentThinkingLevel,
   AgentProviderAdapter,
@@ -35,8 +36,19 @@ import {
   createSkillActivationFromPath,
 } from '@proma/shared'
 import type { CanUseToolOptions, PermissionResult } from '../agent-permission-service'
-import { isPromptTooLongError } from '../agent-error-utils'
-
+import {
+  AGENT_RETRY_BASE_DELAY_MS,
+  AGENT_RETRY_MAX_DELAY_MS,
+  PI_STREAM_TRUNCATION_MAX_RETRIES,
+  PI_STREAM_TRUNCATION_RETRY_DELAYS_MS,
+  appendPiStreamTruncationDiagnostics,
+  getPiStreamTruncationRetryDelayMs,
+  isPiStreamTruncationError,
+  isPromptTooLongError,
+  isSafePiStreamTruncationRetry,
+  type PiStreamTruncationDiagnostics,
+  type PiStreamTruncationStopReason,
+} from '../agent-error-utils'
 import type {
   AgentSession,
   AgentSessionEvent,
@@ -67,6 +79,8 @@ import { createOpenAIReasoningRequestExtension } from './pi-openai-reasoning-req
 import { mergeRuntimeEnv, type AgentRuntimeEnv } from '../agent-runtime-env'
 import { sanitizePiMessageImageContent, sanitizeToolResultImageContent } from '../image-content-validation'
 import {
+  attachPiStreamTruncationDiagnostics,
+  collectUnexecutedToolCalls,
   convertPiMessage,
   convertResultMessage,
   displayToolName,
@@ -80,7 +94,13 @@ import {
 import { DEFAULT_CONTEXT_WINDOW, buildModel } from './pi-model-registry'
 import { PendingPromptSkillActivationTracker } from './pi-skill-activation-tracker'
 import { normalizePiToolResultDetails, serializePiToolResultPayload } from './pi-tool-result-json'
-import { createPiRetryTerminalGate, mapPiNativeRetryEvent } from './pi-retry-control'
+import {
+  classifyDeterministicRetryStop,
+  createPiDeterministicRetryController,
+  createPiRetryStopUpdate,
+  createPiRetryTerminalGate,
+  mapPiNativeRetryEvent,
+} from './pi-retry-control'
 import {
   closePiRequestProxyDispatcher,
   createPiRequestProxyDispatcher,
@@ -88,6 +108,7 @@ import {
   runWithPiRequestProxy,
 } from './pi-request-proxy'
 import type { BackgroundCommandService } from '../background-command-service'
+import { WINDOWS_BACKGROUND_RUNNER } from '../background-command-windows-runner'
 import { createManagedPiShellTool, createPiBackgroundQueryTool, type PiBackgroundCommandClient } from './pi-background-command-tool'
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
@@ -98,10 +119,370 @@ type SkillLoadResult = ReturnType<ResourceLoader['getSkills']>
 
 // Pi 0.86 将单次 agent retry 退避限制为 maxAgentDelayMs（默认 60 秒）。
 // Proma 保持约十分钟的重试预算：1 + 2 + 4 + 8 + 16 + 32 + (8 × 60) = 543 秒。
+// 退避基数与上限取自 agent-error-utils 的共享常量（#39：用户可见诊断文案描述同一策略，
+// 两处共用常量可避免「文案说 2s/30s、实际 1s/60s」这类漂移）。
 const PI_NATIVE_MAX_RETRIES = 14
-const PI_NATIVE_RETRY_BASE_DELAY_MS = 1_000
-const PI_NATIVE_MAX_DELAY_MS = 60_000
 const MAX_AUTOMATIC_COMPACTION_CONTINUATIONS = 20
+
+// ============================================================================
+// #40 响应流截断：事件观测、诊断、有限安全重试
+// ============================================================================
+
+/**
+ * Responses 协议里代表「本轮已正常收尾」的 terminal 事件。
+ *
+ * `response.incomplete` 也算 terminal：它是上游主动给出的收尾（如 max_output_tokens），
+ * 属于「流完整、但回答被截断」的独立情况，不应被误判成「流在 terminal 前结束」。
+ */
+export const PI_RESPONSES_TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'response.completed',
+  'response.incomplete',
+  'response.failed',
+])
+
+export function isPiResponsesTerminalEventType(eventType: string): boolean {
+  return PI_RESPONSES_TERMINAL_EVENT_TYPES.has(eventType)
+}
+
+/** 采集 request ID 的响应头名（大小写不敏感，按优先级依次尝试）。 */
+export const PI_REQUEST_ID_HEADERS = ['x-request-id', 'request-id', 'x-amzn-requestid', 'x-trace-id'] as const
+
+/**
+ * 从 provider 响应头里取 request ID。
+ *
+ * 上游未返回时返回 undefined（诊断里会明确写「未返回」），绝不编造一个 ID。
+ */
+export function extractPiRequestId(headers: Record<string, string> | undefined): string | undefined {
+  if (!headers || typeof headers !== 'object') return undefined
+  const normalized = new Map<string, string>()
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === 'string' && value.trim().length > 0) normalized.set(key.toLowerCase(), value.trim())
+  }
+  for (const name of PI_REQUEST_ID_HEADERS) {
+    const value = normalized.get(name)
+    if (value) return value
+  }
+  return undefined
+}
+
+/** 单次请求的事件观测结果：诊断的唯一事实来源（全部来自 SDK 公开回调）。 */
+export interface PiStreamEventTrace {
+  httpStatus?: number
+  requestId?: string
+  /** 已接收的事件类型（去重保序） */
+  eventTypes: string[]
+  lastEventType?: string
+  sawTerminalResponseEvent: boolean
+  /** 是否已收到可见输出增量（文本 / 思考 / 工具调用参数） */
+  partialOutput: boolean
+  /** 本次尝试里模型是否请求了工具调用（可能只写到一半） */
+  requestedToolCall: boolean
+}
+
+/** 事件类型去重上限：只保留最近 16 个，够定位断点又不会把诊断撑爆。 */
+const PI_STREAM_EVENT_TYPES_LIMIT = 16
+
+/** 从 provider 原始流事件里读出事件类型（不同网关的字段名不一致，按优先级兜底）。 */
+export function readPiProviderStreamEventType(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined
+  const record = data as Record<string, unknown>
+  const candidate = record.type ?? record.event ?? record.event_type
+  return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : undefined
+}
+
+function readPiHttpStatus(response: unknown): number | undefined {
+  if (!response || typeof response !== 'object') return undefined
+  const status = (response as { status?: unknown }).status
+  return typeof status === 'number' && Number.isFinite(status) ? status : undefined
+}
+
+function hasVisibleDelta(record: Record<string, unknown>): boolean {
+  const delta = record.delta
+  if (typeof delta === 'string') return delta.length > 0
+  if (delta && typeof delta === 'object') return Object.keys(delta).length > 0
+  const text = record.text
+  if (typeof text === 'string') return text.length > 0
+  return false
+}
+
+function isFunctionCallItem(record: Record<string, unknown>): boolean {
+  const item = record.item
+  if (item && typeof item === 'object') {
+    const type = (item as { type?: unknown }).type
+    if (typeof type === 'string' && /function_call|tool_call|computer_call/i.test(type)) return true
+  }
+  const name = record.name
+  return typeof name === 'string' && /tool|function/i.test(record.type as string ?? '')
+}
+
+/** 把一条 provider 流事件并进 trace（纯函数式副作用，便于单测）。 */
+export function recordPiProviderStreamEvent(trace: PiStreamEventTrace, data: unknown): void {
+  const eventType = readPiProviderStreamEventType(data)
+  const record = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+  if (eventType) {
+    trace.lastEventType = eventType
+    if (!trace.eventTypes.includes(eventType)) {
+      trace.eventTypes.push(eventType)
+      if (trace.eventTypes.length > PI_STREAM_EVENT_TYPES_LIMIT) trace.eventTypes.shift()
+    }
+    if (isPiResponsesTerminalEventType(eventType)) trace.sawTerminalResponseEvent = true
+    if (/output_item\.(added|done)$/.test(eventType) && isFunctionCallItem(record)) trace.requestedToolCall = true
+  }
+  if (hasVisibleDelta(record)) trace.partialOutput = true
+}
+
+/** 事件观测器：包住 streamFunction 的 options，把 onResponse/onProviderStreamEvent 串起来。 */
+export interface PiStreamDiagnosticsTracker {
+  /** 每次真实发起流式请求时调用：注入观测回调，并开启一次新的 trace */
+  wrapOptions<T extends object>(options: T): T
+  getLastAttempt(): PiStreamEventTrace | undefined
+  reset(): void
+}
+
+export function createPiStreamDiagnosticsTracker(): PiStreamDiagnosticsTracker {
+  let lastAttempt: PiStreamEventTrace | undefined
+
+  function wrapOptions<T extends object>(options: T): T {
+    const trace: PiStreamEventTrace = {
+      eventTypes: [],
+      sawTerminalResponseEvent: false,
+      partialOutput: false,
+      requestedToolCall: false,
+    }
+    lastAttempt = trace
+    const source = options as Record<string, unknown>
+    const originalOnResponse = source.onResponse
+    const originalOnStreamEvent = source.onProviderStreamEvent
+    return {
+      ...options,
+      onResponse: (response: unknown, model: unknown) => {
+        const httpStatus = readPiHttpStatus(response)
+        if (httpStatus != null) trace.httpStatus = httpStatus
+        const headers = (response as { headers?: Record<string, string> } | undefined)?.headers
+        const requestId = extractPiRequestId(headers)
+        if (requestId) trace.requestId = requestId
+        return typeof originalOnResponse === 'function' ? originalOnResponse(response, model) : undefined
+      },
+      onProviderStreamEvent: (data: unknown, model: unknown) => {
+        recordPiProviderStreamEvent(trace, data)
+        return typeof originalOnStreamEvent === 'function' ? originalOnStreamEvent(data, model) : undefined
+      },
+    } as unknown as T
+  }
+
+  return {
+    wrapOptions,
+    getLastAttempt: () => lastAttempt,
+    reset: () => { lastAttempt = undefined },
+  }
+}
+
+/** 流截断重试是否安全（#40 核心判定）。 */
+export interface PiStreamTruncationRetryDecision {
+  retry: boolean
+  /** retry=true 时，SDK 应 sleep 的毫秒数（与 pi-ai retryDelayMs 同公式） */
+  delayMs?: number
+  /** retry=false 时的停止原因 */
+  reason?: PiStreamTruncationStopReason
+}
+
+/**
+ * 判定第 attempt 次（1 起）自动重试是否允许。
+ *
+ * 顺序即语义优先级：
+ * 1. 已有工具真正执行 → `tool_side_effect`：重发会重复副作用（#40 明确禁止）；
+ * 2. 已收到部分输出增量 → `partial_output`：重发会重复内容；
+ * 3. 超出上限 → `retry_limit_reached`。
+ *
+ * 三者都不命中才允许重试，退避取 `retryDelaysMs[attempt-1]`（默认与 SDK 公式一致）。
+ */
+export function decidePiStreamTruncationRetry(input: {
+  attempt: number
+  executedTool: boolean
+  trace?: PiStreamEventTrace
+  maxRetries?: number
+  retryDelaysMs?: readonly number[]
+}): PiStreamTruncationRetryDecision {
+  const maxRetries = input.maxRetries ?? PI_STREAM_TRUNCATION_MAX_RETRIES
+  const attempt = Number.isFinite(input.attempt) && input.attempt >= 1 ? Math.floor(input.attempt) : 1
+  if (input.executedTool) return { retry: false, reason: 'tool_side_effect' }
+  if (input.trace?.partialOutput) return { retry: false, reason: 'partial_output' }
+  if (attempt > maxRetries) return { retry: false, reason: 'retry_limit_reached' }
+  const delays = input.retryDelaysMs ?? PI_STREAM_TRUNCATION_RETRY_DELAYS_MS
+  const delayMs = delays[attempt - 1] ?? getPiStreamTruncationRetryDelayMs(attempt)
+  return { retry: true, delayMs }
+}
+
+/** 停止重试的一次记录：诊断 + 判定，供上层落盘与文案复用。 */
+export interface PiStreamTruncationStop {
+  attempt: number
+  decision: PiStreamTruncationRetryDecision
+  diagnostics: PiStreamTruncationDiagnostics
+}
+
+/** 用 trace + 运行时事实组装诊断（缺失字段保持 undefined，展示层写「未返回/未采集」）。 */
+export function buildPiStreamTruncationDiagnostics(input: {
+  trace?: PiStreamEventTrace
+  attempt: number
+  executedTool: boolean
+  stopReason?: PiStreamTruncationStopReason
+  maxRetries?: number
+  retryDelaysMs?: readonly number[]
+}): PiStreamTruncationDiagnostics {
+  const trace = input.trace
+  return {
+    httpStatus: trace?.httpStatus,
+    requestId: trace?.requestId,
+    eventTypes: [...(trace?.eventTypes ?? [])],
+    lastEventType: trace?.lastEventType,
+    sawTerminalResponseEvent: trace?.sawTerminalResponseEvent ?? false,
+    partialOutput: trace?.partialOutput ?? false,
+    requestedToolCall: trace?.requestedToolCall ?? false,
+    executedTool: input.executedTool,
+    retryAttempt: Number.isFinite(input.attempt) && input.attempt >= 1 ? Math.floor(input.attempt) - 1 : 0,
+    retryLimit: input.maxRetries ?? PI_STREAM_TRUNCATION_MAX_RETRIES,
+    retryStopReason: input.stopReason,
+    retryDelaysMs: input.retryDelaysMs ?? PI_STREAM_TRUNCATION_RETRY_DELAYS_MS,
+  }
+}
+
+/** 流截断重试控制器：拦截 SDK 的 auto_retry_start，必要时中止重试链。 */
+export interface PiStreamTruncationController {
+  /** 返回 allowed=继续交给 SDK 重试；stopped=已调度中止；ignored=不是流截断/重复事件 */
+  handleRetryStart(event: { attempt?: number }): 'ignored' | 'allowed' | 'stopped'
+  /** 一次性取走停止记录（取走后清空，避免重复补发终态） */
+  takeStopped(): PiStreamTruncationStop | undefined
+  /** 目前允许过的最大重试序号（用于诊断） */
+  getAllowedRetries(): number
+  reset(): void
+}
+
+/**
+ * 创建流截断重试控制器。
+ *
+ * 与 #41 的确定性重试控制器同一套机制：`abortRetry()` 必须延后到当前 microtask 之后执行，
+ * 因为 Pi 是先发 `auto_retry_start` 再创建 AbortController 再 sleep，
+ * 同步 abort 会打在那个尚未生效的控制器上。
+ */
+export function createPiStreamTruncationController(options: {
+  abortRetry: () => void
+  getTrace: () => PiStreamEventTrace | undefined
+  hasExecutedTool: () => boolean
+  maxRetries?: number
+  retryDelaysMs?: readonly number[]
+  schedule?: (task: () => void) => void
+  warn?: (message: string) => void
+}): PiStreamTruncationController {
+  const schedule = options.schedule ?? ((task: () => void) => { queueMicrotask(task) })
+  const warn = options.warn ?? ((message: string) => { console.warn(message) })
+  let stopped: PiStreamTruncationStop | undefined
+  let allowedRetries = 0
+  let abortScheduled = false
+
+  function handleRetryStart(event: { attempt?: number }): 'ignored' | 'allowed' | 'stopped' {
+    if (stopped) return 'ignored'
+    const rawAttempt = event?.attempt
+    if (typeof rawAttempt !== 'number' || !Number.isFinite(rawAttempt) || rawAttempt < 1) return 'ignored'
+    const attempt = Math.floor(rawAttempt)
+    const decision = decidePiStreamTruncationRetry({
+      attempt,
+      executedTool: options.hasExecutedTool(),
+      trace: options.getTrace(),
+      maxRetries: options.maxRetries,
+      retryDelaysMs: options.retryDelaysMs,
+    })
+    if (decision.retry) {
+      allowedRetries = attempt
+      return 'allowed'
+    }
+    stopped = {
+      attempt,
+      decision,
+      diagnostics: buildPiStreamTruncationDiagnostics({
+        trace: options.getTrace(),
+        attempt,
+        executedTool: options.hasExecutedTool(),
+        stopReason: decision.reason,
+        maxRetries: options.maxRetries,
+        retryDelaysMs: options.retryDelaysMs,
+      }),
+    }
+    if (!abortScheduled) {
+      abortScheduled = true
+      schedule(() => {
+        try {
+          options.abortRetry()
+        } catch (error) {
+          // 中止失败不能让流程卡在重试链里：记一条 warn 继续，最终仍以截断错误收尾
+          warn(`[pi-stream] 中止流截断重试失败: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      })
+    }
+    return 'stopped'
+  }
+
+  return {
+    handleRetryStart,
+    takeStopped: () => {
+      const current = stopped
+      stopped = undefined
+      return current
+    },
+    getAllowedRetries: () => allowedRetries,
+    reset: () => {
+      stopped = undefined
+      allowedRetries = 0
+      abortScheduled = false
+    },
+  }
+}
+
+/**
+ * 为「已请求但没执行」的工具调用补写终态 toolResult（#40）。
+ *
+ * 复用 #36 的终态机制（`createTerminalToolResultMessage` + `settledToolCallIds` 去重），
+ * 因此不会产生未配对 tool_calls：被 Pi 执行过的调用（仍在 inFlightToolCalls 里）跳过，
+ * 已补写过的跳过。
+ */
+export function settleUnexecutedToolCalls(
+  active: Pick<ActivePiSession, 'inFlightToolCalls' | 'settledToolCallIds' | 'sdkSessionId'> & {
+    eventQueue?: { push: (value: SDKMessage) => void }
+  },
+  message: AssistantMessage,
+): string[] {
+  const executedToolCallIds = new Set(active.inFlightToolCalls.keys())
+  const settled: string[] = []
+  for (const ref of collectUnexecutedToolCalls(message, executedToolCallIds)) {
+    if (active.settledToolCallIds.has(ref.toolCallId)) continue
+    const toolResult = createTerminalToolResultMessage(
+      ref.toolCallId,
+      ref.toolName,
+      active.sdkSessionId ?? '',
+      'stream_truncated',
+    )
+    active.settledToolCallIds.add(ref.toolCallId)
+    active.eventQueue?.push(toolResult)
+    settled.push(ref.toolCallId)
+  }
+  return settled
+}
+
+/** 把诊断附加到延迟终态的 assistant 错误消息与 result 上（#40）。 */
+export function attachPiStreamTruncationDiagnosticsToTerminal<T extends SDKMessage>(
+  message: T,
+  baseErrorMessage: string,
+  diagnostics: PiStreamTruncationDiagnostics,
+): T {
+  return attachPiStreamTruncationDiagnostics(message, baseErrorMessage, diagnostics) as T
+}
+
+/**
+ * 判断一条错误文案是否「流截断」且允许重试（供上层复核，避免与 #41 的确定性停止打架）。
+ */
+export function isPiStreamTruncationRetryable(message: string | undefined): boolean {
+  if (!isPiStreamTruncationError(message)) return false
+  return isSafePiStreamTruncationRetry(message ?? '')
+}
 
 export function shouldMarkCompactionAfterCompletedTurn(
   terminalResult: SDKMessage | undefined,
@@ -206,6 +587,13 @@ interface ActivePiSession {
   skillWorkspaceSlug?: string
   pendingSkillActivations: PendingPromptSkillActivationTracker
   onSkillActivated?: (activations: SkillActivation[], userMessageUuid: string) => void
+  /** 已收到 tool_execution_start 但尚未收到 tool_execution_end 的工具调用（toolCallId → 展示名）。 */
+  inFlightToolCalls: Map<string, string>
+  /** 已经补写过合成终态 tool_result 的 toolCallId，保证每个调用只有一条终态。 */
+  settledToolCallIds: Set<string>
+  /** 事件队列与 SDK 会话 ID，供 abort / 新 turn 接管时补写终态 tool_result。 */
+  eventQueue?: AsyncQueue<SDKMessage>
+  sdkSessionId?: string
 }
 
 interface PendingInterruptPrompt {
@@ -424,6 +812,8 @@ function createActivePiSession(): ActivePiSession {
     interrupting: false,
     pendingInterruptPrompts: [],
     pendingSkillActivations: new PendingPromptSkillActivationTracker(),
+    inFlightToolCalls: new Map<string, string>(),
+    settledToolCallIds: new Set<string>(),
     readySettled: false,
     disposed: false,
   }
@@ -453,6 +843,119 @@ function rejectPendingInterruptPrompts(active: ActivePiSession, error: unknown):
     active.pendingSkillActivations.discard(prompt.skillActivationId)
     prompt.rejectAccepted(error)
   }
+}
+
+/** 工具调用的四种终态里，只有「已中止」「新 turn 接管」「流截断」不会由 Pi 自己产出 toolResult。 */
+export type PiToolTerminalReason = 'aborted' | 'interrupted' | 'stream_truncated'
+
+const PI_TOOL_TERMINAL_TEXT: Record<PiToolTerminalReason, string> = {
+  aborted: '工具执行已被用户中止，未产生结果。',
+  interrupted: '工具执行已被新消息接管，未产生结果。',
+  stream_truncated: '响应流在结束事件前中断，该工具调用未被执行，未产生结果。',
+}
+
+/**
+ * 为一个从未收到终态的工具调用补写唯一一条 tool_result。
+ * Pi 的 parallel 分支在 tool_execution_start 之后遇到 abort 会直接 break，
+ * 这些调用既没有 tool_execution_end 也不会有 toolResult 消息，必须由适配器补齐。
+ */
+export function createTerminalToolResultMessage(
+  toolCallId: string,
+  toolName: string,
+  sessionId: string,
+  reason: PiToolTerminalReason,
+): SDKMessage {
+  return {
+    type: 'user',
+    message: {
+      content: [{
+        type: 'tool_result',
+        tool_use_id: toolCallId,
+        content: [{ type: 'text', text: PI_TOOL_TERMINAL_TEXT[reason] }],
+        is_error: true,
+      }],
+    },
+    tool_use_result: { terminalReason: reason, toolName },
+    parent_tool_use_id: null,
+    session_id: sessionId,
+    uuid: randomUUID(),
+  } as unknown as SDKMessage
+}
+
+/**
+ * 找出「只有工具调用、没有配对结果」的历史消息（#9 发送前校验）。
+ *
+ * Pi 会把 transcript 原样发给 provider；只要有一条 `toolCall` 缺少对应 `toolResult`，
+ * 上游就会以 400 拒绝整轮请求（`tool_use must be followed by tool_result`），
+ * 而模型侧永远看不到是哪一条缺失，用户只会看到一条无法归因的执行错误。
+ *
+ * 只按 `toolCallId` 判定配对、不区分结果来源：适配器补写的合成终态
+ * （`createTerminalToolResultMessage`）与 Pi 自己产出的结果一视同仁，
+ * 因此 t13 的补写不会被误判为未配对。
+ */
+export function findUnpairedToolCalls(
+  messages: ReadonlyArray<{ role?: unknown; content?: unknown; toolCallId?: unknown }>,
+): string[] {
+  const pending = new Map<string, string>()
+  for (const message of messages) {
+    if (message.role === 'assistant' && Array.isArray(message.content)) {
+      for (const block of message.content as ReadonlyArray<{ type?: unknown; id?: unknown; name?: unknown }>) {
+        if (block?.type === 'toolCall' && typeof block.id === 'string') {
+          pending.set(block.id, typeof block.name === 'string' ? block.name : 'unknown')
+        }
+      }
+      continue
+    }
+    // 结果可能出现在 toolResult 消息上；缺失时保留在 pending 里供调用方报错。
+    if (message.role === 'toolResult' && typeof message.toolCallId === 'string') {
+      pending.delete(message.toolCallId)
+    }
+  }
+  return [...pending.entries()].map(([toolCallId, toolName]) => (
+    toolName === 'unknown' ? toolCallId : `${toolName}(${toolCallId})`
+  ))
+}
+
+/**
+ * 构造 #9 的「历史消息缺少工具调用配对」可恢复错误。
+ *
+ * 文案必须命中 `UNPAIRED_TOOL_CALLS_PATTERN`，让既有分类把它映射成
+ * `unpaired_tool_calls`（可压缩上下文 / 在新会话重试），而不是泛化的执行错误。
+ */
+export function createUnpairedToolCallsError(unpairedToolCalls: readonly string[]): Error {
+  return new Error(
+    `历史消息中的工具调用缺少对应的工具调用响应（unpaired tool calls）：${unpairedToolCalls.join('、')}。`
+    + '上游会以 400 拒绝该请求；已阻止发送这条已知无效的消息序列，'
+    + '请压缩上下文后重试，或在新的会话中继续。',
+  )
+}
+
+/**
+ * 把所有仍处于 in-flight 的工具调用收敛成明确终态。
+ * 每个 toolCallId 只会补写一次，重复调用（例如 abort 与 agent_end 先后触发）不会产生重复结果。
+ */
+export function settleInFlightToolCalls(
+  // 只依赖队列的 push 能力：测试与调用方无需构造完整 AsyncQueue。
+  active: Pick<ActivePiSession, 'inFlightToolCalls' | 'settledToolCallIds' | 'sdkSessionId'> & {
+    eventQueue?: { push: (value: SDKMessage) => void }
+  },
+  reason: PiToolTerminalReason,
+): string[] {
+  const queue = active.eventQueue
+  const sessionId = active.sdkSessionId
+  if (!queue || !sessionId) {
+    active.inFlightToolCalls.clear()
+    return []
+  }
+  const settled: string[] = []
+  for (const [toolCallId, toolName] of [...active.inFlightToolCalls]) {
+    active.inFlightToolCalls.delete(toolCallId)
+    if (active.settledToolCallIds.has(toolCallId)) continue
+    active.settledToolCallIds.add(toolCallId)
+    queue.push(createTerminalToolResultMessage(toolCallId, toolName, sessionId, reason))
+    settled.push(toolCallId)
+  }
+  return settled
 }
 
 async function waitForActiveSession(active: ActivePiSession): Promise<AgentSession> {
@@ -1156,20 +1659,134 @@ export function buildWslBashArgs(
   ]
 }
 
+/** 一次前台 Shell 运行的运行期观测：PID、已运行时长、日志路径与最后输出时间。 */
+export interface ShellRunSummary {
+  pid?: number
+  startedAt: number
+  endedAt?: number
+  logPath: string
+  lastOutputAt?: number
+  outputBytes: number
+}
+
+export interface ShellRunMonitor {
+  record(data: Buffer): void
+  finish(pid?: number): ShellRunSummary
+  summary(pid?: number): ShellRunSummary
+}
+
+/**
+ * 为前台 Shell 命令提供可核验的运行期信息。
+ * 日志路径在命令开始时就确定并立即创建，因此超时或 abort 之后用户仍能打开完整输出。
+ */
+export function createShellRunMonitor(command: string, logDirectory: string = tmpdir()): ShellRunMonitor {
+  mkdirSync(logDirectory, { recursive: true })
+  const logPath = join(logDirectory, `proma-shell-${randomUUID()}.log`)
+  const stream = createWriteStream(logPath, { flags: 'a' })
+  stream.on('error', () => { /* 日志写入失败不影响命令执行 */ })
+  stream.write(`# command: ${command}\n# startedAt: ${new Date().toISOString()}\n`)
+  const startedAt = Date.now()
+  const state: ShellRunSummary = { startedAt, logPath, outputBytes: 0 }
+  return {
+    record(data: Buffer): void {
+      state.outputBytes += data.length
+      state.lastOutputAt = Date.now()
+      stream.write(data)
+    },
+    summary(pid?: number): ShellRunSummary {
+      return { ...state, ...(pid === undefined ? {} : { pid }), endedAt: state.endedAt ?? Date.now() }
+    },
+    finish(pid?: number): ShellRunSummary {
+      state.endedAt = Date.now()
+      if (pid !== undefined) state.pid = pid
+      stream.end(`\n# endedAt: ${new Date(state.endedAt).toISOString()}\n# pid: ${state.pid ?? '未知'}\n`)
+      return { ...state }
+    },
+  }
+}
+
+/** 把运行期信息渲染成用户可见的单行文案（写入工具结果尾部）。 */
+export function formatShellRunSummary(summary: ShellRunSummary): string {
+  const now = summary.endedAt ?? Date.now()
+  const elapsedSeconds = Math.max(0, Math.round((now - summary.startedAt) / 1000))
+  const lastOutput = summary.lastOutputAt
+    ? new Date(summary.lastOutputAt).toISOString()
+    : '尚无输出'
+  return [
+    `PID：${summary.pid ?? '未知'}`,
+    `已运行时长：${elapsedSeconds} 秒`,
+    `日志路径：${summary.logPath}`,
+    `最后输出时间：${lastOutput}`,
+  ].join('｜')
+}
+
+/** WSL 侧单引号转义；与后台命令执行器保持一致。 */
+function quoteWslShell(value: string): string {  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+const WSL_PROCESS_GROUP_MARKER_PREFIX = 'PROMA_WSL_PGID'
+
+/**
+ * 让 WSL 内的命令成为独立进程组组长（setsid），并把组 ID 写到 stderr 标记行。
+ * 只有拿到进程组 ID，abort / 超时时才能用 `kill -KILL -- -<pgid>` 终止整棵子树。
+ */
+export function buildWslProcessGroupBashArgs(
+  runtimeEnv: Pick<AgentRuntimeEnv, 'wslDistro'>,
+  cwd: string,
+  command: string,
+  env: NodeJS.ProcessEnv | undefined,
+  marker: string,
+): string[] {
+  const announce = `echo ${quoteWslShell(marker)}:"$$" >&2\n`
+  return [
+    ...(runtimeEnv.wslDistro ? ['--distribution', runtimeEnv.wslDistro] : []),
+    '--cd',
+    windowsPathToWslPath(cwd),
+    '--exec',
+    'setsid',
+    '--wait',
+    'bash',
+    '-c',
+    `${announce}${buildWslCommand(command, env)}`,
+  ]
+}
+
+/** 终止 WSL 进程组；控制命令自身也必须限时，避免 wsl.exe 卡死导致工具永不返回。 */
+async function killWslProcessGroup(runtimeEnv: AgentRuntimeEnv, pgid: number): Promise<void> {
+  const args = [
+    ...(runtimeEnv.wslDistro ? ['--distribution', runtimeEnv.wslDistro] : []),
+    '--exec',
+    'bash',
+    '-c',
+    `kill -KILL -- -${pgid}`,
+  ]
+  await new Promise<void>((resolve) => {
+    const control = spawn(runtimeEnv.wslCommand ?? 'wsl.exe', args, { stdio: 'ignore', windowsHide: true })
+    const timer = setTimeout(() => { control.kill('SIGKILL'); resolve() }, 5_000)
+    control.once('error', () => { clearTimeout(timer); resolve() })
+    control.once('close', () => { clearTimeout(timer); resolve() })
+  })
+}
+
 function createWslBashOperations(runtimeEnv: AgentRuntimeEnv): BashOperations {
   return {
     exec(command, cwd, options) {
       return new Promise((resolve, reject) => {
         const mergedEnv = mergeRuntimeEnv(process.env, options.env)
-        const args = buildWslBashArgs(runtimeEnv, cwd, command, mergedEnv)
+        const marker = `${WSL_PROCESS_GROUP_MARKER_PREFIX}_${randomUUID().replace(/-/g, '')}`
+        const args = buildWslProcessGroupBashArgs(runtimeEnv, cwd, command, mergedEnv, marker)
         const child = spawn(runtimeEnv.wslCommand ?? 'wsl.exe', args, {
           env: mergedEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
         })
+        const monitor = createShellRunMonitor(command)
         let settled = false
         let timedOut = false
         let timeoutHandle: NodeJS.Timeout | undefined
+        let pgid: number | undefined
+        let stderr = ''
+        let killing: Promise<void> | undefined
 
         const cleanup = (): void => {
           if (timeoutHandle) clearTimeout(timeoutHandle)
@@ -1179,10 +1796,15 @@ function createWslBashOperations(runtimeEnv: AgentRuntimeEnv): BashOperations {
           if (settled) return
           settled = true
           cleanup()
+          const summary = monitor.finish(child.pid ?? pgid)
+          // 终态必须带上 PID / 已运行时长 / 日志路径 / 最后输出时间，方便用户核查残留进程与完整输出。
+          options.onData(Buffer.from(`\n[运行信息] ${formatShellRunSummary(summary)}\n`, 'utf8'))
           fn()
         }
         const killChild = (): void => {
-          if (!child.killed) child.kill('SIGTERM')
+          // 进程组终止是权威路径；wsl.exe 外壳只是兜底，避免 Linux 侧已经死掉但外壳仍在。
+          killing ??= (pgid ? killWslProcessGroup(runtimeEnv, pgid) : Promise.resolve())
+            .finally(() => { if (!child.killed) child.kill('SIGTERM') })
         }
         const onAbort = (): void => {
           killChild()
@@ -1194,12 +1816,34 @@ function createWslBashOperations(runtimeEnv: AgentRuntimeEnv): BashOperations {
           return
         }
 
-        child.stdout?.on('data', options.onData)
-        child.stderr?.on('data', options.onData)
+        child.stdout?.on('data', (data: Buffer) => { monitor.record(data); options.onData(data) })
+        child.stderr?.on('data', (data: Buffer) => {
+          stderr += data.toString('utf8')
+          let index: number
+          while ((index = stderr.indexOf('\n')) >= 0) {
+            const line = stderr.slice(0, index)
+            stderr = stderr.slice(index + 1)
+            const prefix = `${marker}:`
+            if (line.trim().startsWith(prefix)) {
+              const value = Number(line.trim().slice(prefix.length))
+              if (Number.isSafeInteger(value) && value > 0) { pgid = value; continue }
+            }
+            const buffer = Buffer.from(`${line}\n`, 'utf8')
+            monitor.record(buffer)
+            options.onData(buffer)
+          }
+          if (stderr.length > 4096) {
+            const buffer = Buffer.from(stderr, 'utf8')
+            monitor.record(buffer)
+            options.onData(buffer)
+            stderr = ''
+          }
+        })
         child.on('error', (error) => {
           settle(() => reject(error))
         })
         child.on('close', (code) => {
+          void killing
           if (options.signal?.aborted) {
             settle(() => reject(new Error('aborted')))
           } else if (timedOut) {
@@ -1221,9 +1865,167 @@ function createWslBashOperations(runtimeEnv: AgentRuntimeEnv): BashOperations {
   }
 }
 
+/** 前台 Shell 运行的可核验终态：超时与中止都必须终止整棵子进程树。 */
+export type SupervisedShellOutcome = 'completed' | 'timeout' | 'aborted'
+
+export interface SupervisedShellOptions {
+  resolveShellConfig: () => { shell: string; args: string[]; commandTransport?: 'argv' | 'stdin' }
+  runtimeEnv?: AgentRuntimeEnv
+}
+
+/**
+ * 前台 Shell 的自管执行器。
+ *
+ * Pi 自带的 createLocalShellOperations 在 Windows 上只用一次 fire-and-forget 的 taskkill，
+ * 既不等待也不保证覆盖孙进程；这里改为：
+ * - Windows：复用 background-command-windows-runner.ts 的 Job Object（KILL_ON_JOB_CLOSE），
+ *   子进程树整体纳入 Job，abort / 超时 / 监督器异常退出都会终止整棵树；
+ * - POSIX：detached 独立进程组，abort / 超时用 `kill -KILL -- -<pgid>` 终止整棵树；
+ * 两条路径都等待子树真正退出后才返回终态。
+ */
+export function createSupervisedShellOperations(options: SupervisedShellOptions): BashOperations {
+  return {
+    exec(command, cwd, options2) {
+      return new Promise((resolve, reject) => {
+        const shellConfig = options.resolveShellConfig()
+        const mergedEnv = mergeRuntimeEnv(process.env, options2.env)
+        const monitor = createShellRunMonitor(command)
+        const marker = `PROMA_SHELL_PID_${randomUUID().replace(/-/g, '')}`
+        const useJobObject = process.platform === 'win32'
+        let child: ChildProcess
+        let stopTree: () => void
+        if (useJobObject) {
+          const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+          // Job Object 里用 CreateProcess 启动 shell，不走 PATH 搜索，必须给绝对路径。
+          const shell = resolveWindowsExecutable(shellConfig.shell, mergedEnv)
+          mergedEnv.PROMA_BG_EXECUTABLE = shell
+          mergedEnv.PROMA_BG_ARGUMENTS = Buffer.from(
+            buildWindowsCommandLine(shell, [...shellConfig.args, command]), 'utf8').toString('base64')
+          mergedEnv.PROMA_BG_CWD = cwd
+          mergedEnv.PROMA_BG_MARKER = marker
+          child = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-InputFormat', 'Text',
+            '-EncodedCommand', Buffer.from(WINDOWS_BACKGROUND_RUNNER, 'utf16le').toString('base64')],
+          { cwd, env: mergedEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+          stopTree = () => {
+            // Job Object 的控制通道：写入 stop 触发 TerminateJobObject，整棵子树随之终止。
+            if (child.stdin?.writable) child.stdin.write('stop\n')
+          }
+        } else {
+          child = spawn(shellConfig.shell, [...shellConfig.args, command], {
+            cwd, env: mergedEnv, stdio: ['ignore', 'pipe', 'pipe'],
+            detached: true, windowsHide: true,
+          })
+          stopTree = () => {
+            if (!child.pid) return
+            try { process.kill(-child.pid, 'SIGKILL') } catch { try { child.kill('SIGKILL') } catch { /* 已退出 */ } }
+          }
+        }
+        child.stdin?.on('error', () => { /* 停止请求与退出可能同时发生 */ })
+
+        let settled = false
+        let timedOut = false
+        let aborted = false
+        let timeoutHandle: NodeJS.Timeout | undefined
+        let pgid: number | undefined
+        let stderr = ''
+        const onData = (data: Buffer): void => { monitor.record(data); options2.onData(data) }
+
+        const cleanup = (): void => {
+          if (timeoutHandle) clearTimeout(timeoutHandle)
+          options2.signal?.removeEventListener('abort', onAbort)
+        }
+        const settle = (fn: () => void): void => {
+          if (settled) return
+          settled = true
+          cleanup()
+          const summary = monitor.finish(child.pid ?? pgid)
+          // 终态必须带上 PID / 已运行时长 / 日志路径 / 最后输出时间，方便用户核查残留进程与完整输出。
+          options2.onData(Buffer.from(`\n[运行信息] ${formatShellRunSummary(summary)}\n`, 'utf8'))
+          fn()
+        }
+        const onAbort = (): void => {
+          aborted = true
+          stopTree()
+        }
+
+        if (options2.signal?.aborted) {
+          aborted = true
+          stopTree()
+          settle(() => reject(new Error('aborted')))
+          return
+        }
+
+        child.stdout?.on('data', onData)
+        child.stderr?.on('data', (data: Buffer) => {
+          stderr += data.toString('utf8')
+          let index: number
+          while ((index = stderr.indexOf('\n')) >= 0) {
+            const line = stderr.slice(0, index)
+            stderr = stderr.slice(index + 1)
+            const prefix = `${marker}:`
+            if (line.trim().startsWith(prefix)) {
+              const value = Number(line.trim().slice(prefix.length))
+              if (Number.isSafeInteger(value) && value > 0) { pgid = value; continue }
+            }
+            onData(Buffer.from(`${line}\n`, 'utf8'))
+          }
+          if (stderr.length > 4096) { onData(Buffer.from(stderr, 'utf8')); stderr = '' }
+        })
+        child.on('error', (error) => { settle(() => reject(error)) })
+        child.on('close', (code) => {
+          if (aborted || options2.signal?.aborted) settle(() => reject(new Error('aborted')))
+          else if (timedOut) settle(() => reject(new Error(`timeout:${options2.timeout}`)))
+          else settle(() => resolve({ exitCode: code }))
+        })
+
+        if (options2.timeout !== undefined && options2.timeout > 0) {
+          timeoutHandle = setTimeout(() => { timedOut = true; stopTree() }, options2.timeout * 1000)
+        }
+        options2.signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    },
+  }
+}
+
+function quoteWindowsArgument(value: string): string {
+  return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1')}"`
+}
+
+/**
+ * 拼 Job Object 监督器的 Windows 命令行。
+ * cmd.exe 对 `/c` 之后的引号有特殊规则：只有引号内是可执行文件名时才剥离，
+ * 否则会把引号当成命令名的一部分，所以 cmd 必须传裸命令行；其余 Shell 需要逐参数加引号。
+ */
+export function buildWindowsCommandLine(executable: string, args: string[]): string {
+  const isCmd = /(^|[\\/])cmd(\.exe)?$/i.test(executable)
+  const tail = isCmd ? args.join(' ') : args.map(quoteWindowsArgument).join(' ')
+  return `${quoteWindowsArgument(executable)} ${tail}`
+}
+
+/**
+ * 把可执行名解析成绝对路径。
+ * Job Object 监督器用 CreateProcess 直接启动 shell，不做 PATH 搜索，
+ * 只给 `bash.exe` / `cmd.exe` 这类裸名字会直接失败（系统找不到指定的文件）。
+ */
+export function resolveWindowsExecutable(executable: string, env: NodeJS.ProcessEnv): string {
+  if (isAbsolute(executable)) return executable
+  const pathValue = env.PATH ?? env.Path ?? process.env.PATH ?? process.env.Path ?? ''
+  const extensions = executable.includes('.') ? [''] : ['.exe', '.cmd', '.bat', '.com']
+  for (const dir of pathValue.split(';')) {
+    if (!dir.trim()) continue
+    for (const extension of extensions) {
+      const candidate = join(dir.trim(), `${executable}${extension}`)
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  return executable
+}
+
 function createPromaBashToolOptions(sdk: PiSdk, runtimeEnv: AgentRuntimeEnv | undefined): BashToolOptions {
   return {
-    operations: runtimeEnv?.shellKind === 'wsl' ? createWslBashOperations(runtimeEnv) : sdk.createLocalBashOperations({ shellPath: runtimeEnv?.shellPath }),
+    operations: runtimeEnv?.shellKind === 'wsl'
+      ? createWslBashOperations(runtimeEnv)
+      : createSupervisedShellOperations({ resolveShellConfig: () => sdk.getShellConfig(runtimeEnv?.shellPath), runtimeEnv }),
     spawnHook: ({ command, cwd, env }) => ({ command, cwd, env: mergeRuntimeEnv(env, runtimeEnv?.env) }),
   }
 }
@@ -1255,7 +2057,8 @@ export function selectPiBuiltinShellTool(
 
 function createPromaPowerShellToolOptions(sdk: PiSdk, runtimeEnv: AgentRuntimeEnv | undefined): PowerShellToolOptions {
   return {
-    operations: sdk.createLocalPowerShellOperations(),
+    // PowerShell 与 Bash 共用同一套受监督执行器：Windows 下整棵树进 Job Object。
+    operations: createSupervisedShellOperations({ resolveShellConfig: () => sdk.getPowerShellConfig(), runtimeEnv }),
     spawnHook: ({ command, cwd, env }) => ({ command, cwd, env: mergeRuntimeEnv(env, runtimeEnv?.env) }),
   }
 }
@@ -1368,6 +2171,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
     this.activeSessions.set(input.sessionId, active)
     const queue = createAsyncQueue<SDKMessage>()
     const runtimeGuard = createAgentRuntimeGuard(input)
+    active.eventQueue = queue
     // 同一 session 的新请求可能在旧 IPC 事件之后开始；所有 retry 生命周期均携带这一轮标识。
     const retryRunStartedAt = input.retryRunStartedAt ?? Date.now()
     active.runtimeGuard = runtimeGuard
@@ -1442,6 +2246,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
             start: (request) => this.backgroundService!.start(input.sessionId, request, input.runtimeEnv),
             list: async () => this.backgroundService!.list(input.sessionId),
             output: async (commandId) => this.backgroundService!.details(input.sessionId, commandId),
+            run: async (commandId) => this.backgroundService!.run(input.sessionId, commandId),
           } : undefined),
         ),
         ...buildPromaProductToolDefinitions(sdk, input.canUseTool),
@@ -1458,8 +2263,8 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         retry: {
           enabled: true,
           maxRetries: PI_NATIVE_MAX_RETRIES,
-          baseDelayMs: PI_NATIVE_RETRY_BASE_DELAY_MS,
-          maxAgentDelayMs: PI_NATIVE_MAX_DELAY_MS,
+          baseDelayMs: AGENT_RETRY_BASE_DELAY_MS,
+          maxAgentDelayMs: AGENT_RETRY_MAX_DELAY_MS,
         },
         // Cache warming 会额外发送 provider 请求；在提供显式开关前不应静默增加消耗。
         cacheWarming: 'off',
@@ -1537,10 +2342,17 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       session.agent.toolExecution = 'sequential'
       // Pi session artifact 可以来自旧版本，不能假设其历史 tool_result 已通过当前校验。
       // transformContext 在每个 provider 请求前执行，能隔离 resume 的坏图片而不篡改原 artifact。
+      // 同一挂载点承担 #9 的发送前配对校验：历史里只要有一条 toolCall 缺少配对结果，
+      // 上游就会以 400 拒绝整轮请求，必须在发出前拦下并给出可恢复的类别化错误。
       const previousTransformContext = session.agent.transformContext
-      session.agent.transformContext = async (messages, signal) => sanitizePiMessageImageContent(
-        await previousTransformContext?.(messages, signal) ?? messages,
-      )
+      session.agent.transformContext = async (messages, signal) => {
+        const transformed = await previousTransformContext?.(messages, signal) ?? messages
+        const unpairedToolCalls = findUnpairedToolCalls(transformed)
+        if (unpairedToolCalls.length > 0) {
+          throw createUnpairedToolCallsError(unpairedToolCalls)
+        }
+        return sanitizePiMessageImageContent(transformed)
+      }
       // Pi 0.86 的 transcript-aware before_agent_start extension 会在下一轮注入动态项目指令。
       if (piAi && input.codexFastMode && input.provider === 'openai-codex' && isCodexFastModeSupportedModel(input.model)) {
         // Pi 的通用 streamSimple 会丢弃 provider 专属 serviceTier；这里直接走
@@ -1570,14 +2382,18 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       }
       // 代理作用域必须只覆盖模型 provider stream：在整个 session.prompt() 链上设
       // AsyncLocalStorage 会把 MCP/产品工具等同一 Agent loop 中的 fetch 也错误地送进 Codex 代理。
+      // #40：不侵入 SDK——只用官方 onResponse / onProviderStreamEvent 观测真实请求，
+      // 采集 HTTP 状态、request ID 与已接收的事件序列，供流截断诊断使用。
+      const streamDiagnostics = createPiStreamDiagnosticsTracker()
       const providerStreamFn = session.agent.streamFunction
       session.agent.streamFunction = (requestModel, context, options) => runWithPiRequestProxy(
         requestProxyDispatcher,
-        () => providerStreamFn(requestModel, context, options),
+        () => providerStreamFn(requestModel, context, options ? streamDiagnostics.wrapOptions(options) : options),
       )
       installRuntimeGuardHooks(session, runtimeGuard)
       installCurrentSessionCompactionHooks(session)
       active.session = session
+      active.sdkSessionId = session.sessionId
       resolveActiveReady(active, session)
 
       if (active.abortRequested) {
@@ -1605,6 +2421,27 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         assistantUuid: string
       }>()
       let pendingNativeOverflowRecovery = false
+      // #41/#6/#9：确定性错误命中后中止本轮 native retry；停止原因与 request ID 进入 retry 诊断。
+      const deterministicRetryController = createPiDeterministicRetryController({
+        abortRetry: () => session.abortRetry(),
+        warn: (message, error) => {
+          console.warn(message, error instanceof Error ? error.message : String(error))
+        },
+      })
+      // 中止退避后 SDK 不会再产出新的 agent_end，这里暂存本轮 messages 以便补出终态 result。
+      let deterministicRetryStopMessages: Parameters<typeof convertResultMessage>[0] | undefined
+      // #40：本轮是否已有工具真正执行（有副作用就不能盲目重发请求）。
+      let turnExecutedTool = false
+      // #40：流截断被判定为「不可重试」时中止 SDK 重试链；命中后 SDK 不再产出 agent_end。
+      const streamTruncationController = createPiStreamTruncationController({
+        abortRetry: () => session.abortRetry(),
+        getTrace: () => streamDiagnostics.getLastAttempt(),
+        hasExecutedTool: () => turnExecutedTool,
+        warn: (message) => {
+          console.warn(message)
+        },
+      })
+      let streamTruncationStopMessages: Parameters<typeof convertResultMessage>[0] | undefined
       // message_end 发生在 Pi 落盘前；保留对象身份，待 prompt 完成后从
       // SessionManager entries 精确取得 Pi entry ID，绝不按文本猜测。
       const finalAssistantUuids = new Map<AssistantMessage, string>()
@@ -1628,17 +2465,72 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         assistantMessage: AssistantMessage
         sdkMessage: SDKMessage
         assistantUuid: string
+        /** #40：命中流截断时的诊断，内联进错误消息后随会话落盘 */
+        diagnostics?: PiStreamTruncationDiagnostics
       }): void => {
+        const sdkMessage = terminalRetryError.diagnostics
+          ? attachPiStreamTruncationDiagnosticsToTerminal(
+            terminalRetryError.sdkMessage,
+            terminalRetryError.assistantMessage.errorMessage ?? '',
+            terminalRetryError.diagnostics,
+          )
+          : terminalRetryError.sdkMessage
         finalAssistantUuids.set(terminalRetryError.assistantMessage, terminalRetryError.assistantUuid)
         runtimeGuard.recordMessage(terminalRetryError.assistantMessage)
-        queue.push(terminalRetryError.sdkMessage)
+        queue.push(sdkMessage)
         resetAssistantStream()
+      }
+
+      /**
+       * #40：流截断的停止重试收尾。
+       *
+       * 中止 SDK 重试链后不会再产出 agent_end，必须在这里把三件事一次做完，否则会话会停在
+       * 「有半截输出、没有终态」的状态：
+       * 1. 延迟的终态错误落盘（诊断内联，用户与导出都能看到 request ID / 事件序列）；
+       * 2. 已请求但未执行的工具调用补写终态 toolResult（复用 #36 机制，避免未配对 tool_calls）；
+       * 3. 补出 result，让编排层与渲染层正常结束本轮。
+       */
+      const settleStreamTruncationFailure = (stop: PiStreamTruncationStop): void => {
+        const stopMessages = streamTruncationStopMessages
+        streamTruncationStopMessages = undefined
+        const lastAssistant = stopMessages
+          ? [...stopMessages].reverse().find((message): message is AssistantMessage => isAssistantPiMessage(message))
+          : undefined
+
+        const terminalRetryError = retryTerminalGate.settle(false)
+        if (terminalRetryError) {
+          emitTerminalRetryError({ ...terminalRetryError, diagnostics: stop.diagnostics })
+        }
+        if (lastAssistant) settleUnexecutedToolCalls(active, lastAssistant)
+
+        if (stopMessages) {
+          const terminalResult = convertResultMessage(
+            stopMessages,
+            session.sessionId,
+            runtimeGuard.getResultOverride(stopMessages),
+          )
+          const resultWithDiagnostics = attachPiStreamTruncationDiagnosticsToTerminal(
+            terminalResult,
+            lastAssistant?.errorMessage ?? '',
+            stop.diagnostics,
+          )
+          pendingTerminalResult = resultWithDiagnostics
+          completedAgentTurnPendingCompaction = shouldMarkCompactionAfterCompletedTurn(
+            resultWithDiagnostics,
+            compactContextRequested,
+          )
+        }
       }
 
       unsubscribe = session.subscribe((event: AgentSessionEvent) => {
         try {
           switch (event.type) {
             case 'message_start': {
+              // #40：每个新 turn 重置流观测与「已执行工具」标记，避免上一轮的证据污染本轮判定。
+              turnExecutedTool = false
+              streamTruncationStopMessages = undefined
+              streamDiagnostics.reset()
+              streamTruncationController.reset()
               const prompt = getPiUserMessageText(event.message)
               if (!prompt) break
               const pending = active.pendingSkillActivations.consume(prompt)
@@ -1702,6 +2594,8 @@ export class PiAgentAdapter implements AgentProviderAdapter {
               completedAgentTurnPendingCompaction = false
               if (active.abortRequested || (active.interrupting && active.pendingInterruptPrompts.length > 0)) {
                 // 用户停止或插入新 prompt 时，当前 loop 的错误与 result 都不得泄漏到下一轮。
+                // 但仍处于 in-flight 的工具调用必须先收敛成明确终态，否则日志与 UI 都没有 toolResult。
+                settleInFlightToolCalls(active, active.abortRequested ? 'aborted' : 'interrupted')
                 retryTerminalGate.settle(true)
                 pendingNativeOverflowRecovery = false
                 pendingTerminalResult = undefined
@@ -1724,6 +2618,16 @@ export class PiAgentAdapter implements AgentProviderAdapter {
               if (event.willRetry) {
                 // native retry 会在同一 session 中调用 continue()，不要向上游发送终态，
                 // 并保留当前 UUID，供恢复后的输出替换此前 partial。
+                // 若这是确定性错误（重试不会改变结果），先记住本轮 messages：
+                // auto_retry_start 会中止退避，届时需要补出终态 result 才能收束本轮。
+                if (deferredRetryError && classifyDeterministicRetryStop(deferredRetryError.assistantMessage.errorMessage)) {
+                  deterministicRetryStopMessages = event.messages
+                }
+                // #40：流截断同样在这里暂存 messages。安全重试时由 SDK 继续；
+                // 命中「部分输出 / 工具副作用 / 重试上限」而中止时，需要这些 messages 补终态。
+                if (deferredRetryError && isPiStreamTruncationError(deferredRetryError.assistantMessage.errorMessage)) {
+                  streamTruncationStopMessages = event.messages
+                }
                 break
               }
               if (terminalRetryError) {
@@ -1743,9 +2647,65 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 compactContextRequested,
               )
               break
-            case 'auto_retry_start':
-            case 'auto_retry_end':
+            case 'auto_retry_start': {
+              // #41/#6/#9：请求转换未实现、无可用渠道、模型不可用、余额不足都是确定性错误，
+              // 重试不会改变结果，只会把失败拖到 SDK 重试预算上限（当前 14 次、约 9 分钟）。
+              if (deterministicRetryController.handleRetryStart(event)) break
+              // #40：流截断的重试与其它错误分开治理——只有「没有部分输出、没有工具副作用」
+              // 且未超过 PI_STREAM_TRUNCATION_MAX_RETRIES 时才允许 SDK 继续重试；
+              // 否则在这里中止重试链，由 auto_retry_end 收束成可读终态。
+              const pendingTruncationMessage = retryTerminalGate.peek()?.assistantMessage.errorMessage
+              if (isPiStreamTruncationError(pendingTruncationMessage)
+                || isPiStreamTruncationError(event.errorMessage)) {
+                if (streamTruncationController.handleRetryStart(event) === 'stopped') break
+              }
               for (const retry of mapPiNativeRetryEvent(event, { runStartedAt: retryRunStartedAt })) input.onRetry?.(retry)
+              break
+            }
+            case 'auto_retry_end': {
+              for (const retry of mapPiNativeRetryEvent(event, { runStartedAt: retryRunStartedAt })) input.onRetry?.(retry)
+              const stoppedRetry = deterministicRetryController.takeStoppedRetry()
+              // #40：流截断的停止记录与确定性停止互斥（同一时刻只会有一个控制器中止重试链）。
+              if (!stoppedRetry) {
+                const stoppedTruncation = streamTruncationController.takeStopped()
+                if (!stoppedTruncation) break
+                settleStreamTruncationFailure(stoppedTruncation)
+                break
+              }
+              // 停止状态、错误类别与上游 request ID 进入 retry 诊断（attemptData 预留字段）。
+              input.onRetry?.(createPiRetryStopUpdate(event, { runStartedAt: retryRunStartedAt }, stoppedRetry))
+              // 中止退避后 SDK 不会再产出新的 agent_end：主动结算此前延迟的终态错误，
+              // 否则这一轮既没有错误也没有 result，orchestrator 会一直等到 drain 超时。
+              const terminalRetryError = retryTerminalGate.settle(false)
+              if (terminalRetryError) emitTerminalRetryError(terminalRetryError)
+              const stopMessages = deterministicRetryStopMessages
+              deterministicRetryStopMessages = undefined
+              if (stopMessages) {
+                const terminalResult = convertResultMessage(
+                  stopMessages,
+                  session.sessionId,
+                  runtimeGuard.getResultOverride(stopMessages),
+                )
+                pendingTerminalResult = terminalResult
+                completedAgentTurnPendingCompaction = shouldMarkCompactionAfterCompletedTurn(
+                  terminalResult,
+                  compactContextRequested,
+                )
+              }
+              break
+            }
+            case 'tool_execution_start':
+              // #40：工具一旦进入执行就有副作用，本轮不再允许盲目重发请求。
+              turnExecutedTool = true
+              // 记录已进入执行的工具调用；abort / 新 turn 接管时用它补写缺失的终态 tool_result。
+              active.inFlightToolCalls.set(
+                event.toolCallId,
+                displayToolName(event.toolName, event.args as Record<string, unknown> | undefined),
+              )
+              break
+            case 'tool_execution_end':
+              // Pi 已为该调用产出 toolResult，适配器不再补写。
+              active.inFlightToolCalls.delete(event.toolCallId)
               break
             case 'tool_execution_update':
               queue.push({
@@ -1948,6 +2908,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 pendingTerminalResult = undefined
               }
             } finally {
+              // prompt 抛出或 agent_end 未到达时，仍在执行的工具调用也要有唯一终态。
+              if (active.abortRequested || active.interrupting) {
+                settleInFlightToolCalls(active, active.abortRequested ? 'aborted' : 'interrupted')
+              }
               if (active.interrupting) {
                 session.agent.state.messages = dropTrailingAbortedAssistant(session.agent.state.messages)
               }
@@ -1997,10 +2961,17 @@ export class PiAgentAdapter implements AgentProviderAdapter {
     const active = this.activeSessions.get(sessionId)
     if (!active) return
     active.abortRequested = true
+    // 必须在 session.abort() 之前补写：Pi 的 parallel 分支一旦看到 signal.aborted 就直接 break，
+    // 已 start 的工具调用不会再有 tool_execution_end 与 toolResult。
+    settleInFlightToolCalls(active, 'aborted')
     rejectPendingInterruptPrompts(active, createAbortError())
     if (!active.session) rejectActiveReady(active, createAbortError())
     active.session?.abortCompaction()
     active.session?.abort().catch(() => {})
+    // 后台命令的子进程树归主进程服务所有；abort 后必须显式终止，否则会残留整棵进程树。
+    void this.backgroundService?.stopAllForSession(sessionId).catch((error: unknown) => {
+      console.warn('[pi-adapter] 停止会话后台命令失败', sessionId, error)
+    })
   }
 
 
@@ -2053,6 +3024,8 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         // Pi 没有单独的 interrupt()；公开取消 API 是 abort()。
         // 这里把 abort 产生的内部 aborted 终态压住，再由 query 的 prompt chain 发送新消息。
         active.interrupting = true
+        // 新 turn 接管前先给 in-flight 工具调用写入终态，避免下一轮 transcript 缺少 toolResult。
+        settleInFlightToolCalls(active, 'interrupted')
         active.interruptAbortPromise ??= session.abort()
           .finally(() => {
             active.interruptAbortPromise = undefined
@@ -2085,9 +3058,11 @@ export class PiAgentAdapter implements AgentProviderAdapter {
   }
 
   dispose(): void {
+    const sessionIds = [...this.activeSessions.keys()]
     for (const active of this.activeSessions.values()) {
       if (!active.disposed) {
         active.disposed = true
+        settleInFlightToolCalls(active, 'aborted')
         rejectPendingInterruptPrompts(active, createAbortError())
         active.pendingSkillActivations.clear()
         active.session?.dispose()
@@ -2095,5 +3070,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       rejectActiveReady(active, createAbortError())
     }
     this.activeSessions.clear()
+    for (const sessionId of sessionIds) {
+      void this.backgroundService?.stopAllForSession(sessionId).catch((error: unknown) => {
+        console.warn('[pi-adapter] 释放时停止后台命令失败', sessionId, error)
+      })
+    }
   }
 }

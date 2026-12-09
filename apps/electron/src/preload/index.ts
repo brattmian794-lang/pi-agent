@@ -122,6 +122,8 @@ import type {
   AgentQueuedMessageStatus,
   AgentQueuedMessageSnapshot,
   PendingRequestsSnapshot,
+  AskUserResumeRetainedInput,
+  AskUserResumeRetainedResult,
   VaultCandidate,
   VaultDeleteInput,
   VaultTreeEntry,
@@ -247,6 +249,8 @@ export interface ElectronAPI {
   getUnstagedChanges: (dirPath: string, sessionPath?: string, workspaceFilesPath?: string, extraPaths?: string[], sessionId?: string) => Promise<import('@proma/shared').UnstagedChangesResult>
   /** 失效 Git Diff 扫描缓存；省略路径时失效全部仓库 */
   invalidateGitDiffCache: (changedPath?: string) => Promise<void>
+  /** 订阅 Git Diff 扫描进度（主进程推送，返回退订函数） */
+  onGitScanProgress: (callback: (event: import('@proma/shared').GitScanProgressEvent) => void) => () => void
   /** 获取单个文件的 diff */
   getFileDiff: (input: import('@proma/shared').GetFileDiffInput) => Promise<string>
   /** 获取未追踪文件内容 */
@@ -897,6 +901,9 @@ export interface ElectronAPI {
   /** 响应 AskUser 请求 */
   respondAskUser: (response: AskUserResponse) => Promise<void>
 
+  /** 从已保留（超时/中断/取消）的提问继续回答：把原问题与答案带入一次新运行 */
+  resumeAskUserRetained: (input: AskUserResumeRetainedInput) => Promise<AskUserResumeRetainedResult>
+
   // ===== ExitPlanMode 计划审批 =====
 
   /** 响应 ExitPlanMode 请求 */
@@ -904,6 +911,9 @@ export interface ElectronAPI {
 
   /** 获取所有待处理的交互请求快照（渲染进程重载后恢复状态） */
   getPendingRequests: () => Promise<PendingRequestsSnapshot>
+
+  /** 读取指定会话的分口径耗时统计（issue #43） */
+  getSessionTiming: (sessionId: string) => Promise<import('@proma/shared').SessionTimingSnapshot>
 
   // ===== Agent 附件 =====
 
@@ -1446,6 +1456,12 @@ const electronAPI: ElectronAPI = {
 
   invalidateGitDiffCache: (changedPath?: string) => {
     return ipcRenderer.invoke(IPC_CHANNELS.INVALIDATE_GIT_DIFF_CACHE, changedPath)
+  },
+
+  onGitScanProgress: (callback: (event: import('@proma/shared').GitScanProgressEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, progressEvent: import('@proma/shared').GitScanProgressEvent) => callback(progressEvent)
+    ipcRenderer.on(IPC_CHANNELS.GIT_SCAN_PROGRESS, listener)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.GIT_SCAN_PROGRESS, listener)
   },
 
   getFileDiff: (input: import('@proma/shared').GetFileDiffInput) => {
@@ -2394,6 +2410,11 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.ASK_USER_RESPOND, response)
   },
 
+  // 从已保留的提问继续回答（超时/中断后把原问题与答案带入一次新运行）
+  resumeAskUserRetained: (input: AskUserResumeRetainedInput) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.ASK_USER_RESUME_RETAINED, input)
+  },
+
   // ExitPlanMode 计划审批
   respondExitPlanMode: (response: ExitPlanModeResponse) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.EXIT_PLAN_MODE_RESPOND, response)
@@ -2402,6 +2423,11 @@ const electronAPI: ElectronAPI = {
   // 待处理请求恢复
   getPendingRequests: () => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_PENDING_REQUESTS)
+  },
+
+  // 会话耗时统计（issue #43）
+  getSessionTiming: (sessionId: string) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_SESSION_TIMING, sessionId)
   },
 
   // 工作区文件变化通知

@@ -142,6 +142,37 @@ export interface UnstagedChangesResult {
   gitRootNames: string[]
 }
 
+/**
+ * Git Diff 扫描进度的用户可见形态（issue #45）。
+ *
+ * 与主进程内部的 `GitDiffScanProgress` 字段一一对应，但**刻意不含 gitRoot**：
+ * 大工作区扫描时界面只显示阶段与文件规模，绝不把本机绝对路径渲染给用户。
+ */
+export interface GitScanProgress {
+  /** `scan`：diff 结果已解析；`untracked`：正在统计未追踪文件的新增行数 */
+  phase: 'scan' | 'untracked'
+  /** 相对 HEAD 的已追踪变更文件数 */
+  changedFiles: number
+  /** 通过显示规则过滤后的未追踪文件总数 */
+  untrackedFiles: number
+  /** 已统计完成的未追踪文件数（`phase='untracked'` 时有效） */
+  processedUntrackedFiles?: number
+  /** 本次扫描耗时（毫秒，`phase='scan'` 时有效） */
+  durationMs?: number
+}
+
+/**
+ * 扫描进度事件（主进程 → 渲染进程推送）。
+ *
+ * 带 sessionId 是为了让渲染层只认自己会话的进度：多窗口/多会话并存时
+ * 陈旧事件与并发扫描不会互相污染。
+ */
+export interface GitScanProgressEvent {
+  /** 发起扫描的 Agent 会话 ID；空字符串表示调用方未提供会话 */
+  sessionId: string
+  progress: GitScanProgress
+}
+
 /** Git Worktree 信息 */
 export interface WorktreeInfo {
   /** worktree 绝对路径 */
@@ -396,6 +427,8 @@ export const IPC_CHANNELS = {
   GET_GIT_REPO_STATUS: 'git:get-repo-status',
   /** 获取未暂存的变更文件列表 */
   GET_UNSTAGED_CHANGES: 'git:get-unstaged-changes',
+  /** Git Diff 扫描进度推送（主进程 → 渲染进程） */
+  GIT_SCAN_PROGRESS: 'git:scan-progress',
   /** 失效 Git Diff 扫描缓存；可按文件/目录定向失效 */
   INVALIDATE_GIT_DIFF_CACHE: 'git:invalidate-diff-cache',
   /** 获取单个文件的 diff */

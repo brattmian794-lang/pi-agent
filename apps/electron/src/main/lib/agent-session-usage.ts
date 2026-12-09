@@ -21,7 +21,12 @@
  */
 
 import { calculateContextUsageRatio, inferContextWindow } from '@proma/shared'
-import type { SDKAssistantMessage, SDKResultMessage } from '@proma/shared'
+import type { SDKAssistantMessage, SDKMessage, SDKResultMessage, SessionTimingSnapshot } from '@proma/shared'
+import {
+  computeSessionTiming,
+  toSessionTimingReport,
+  type SessionTimingReport,
+} from '@proma/session-core'
 import { existsSync, readFileSync } from 'node:fs'
 import { getAgentSessionMessagesPath } from './config-paths'
 
@@ -112,4 +117,99 @@ function pickResultContextWindow(result: SDKResultMessage): number | undefined {
     if (best === undefined || win > best) best = win
   }
   return best
+}
+
+/**
+ * 读取一个 Agent session 的分口径耗时摘要（issue #43）。
+ *
+ * 口径说明：
+ * - 默认（主口径）是 **Agent 活跃执行时间**，即 Σ result._durationMs；
+ * - 自然时长（含用户离线、跨日等待）只作为辅助信息返回；
+ * - 模型时间 / 外部确认时间在当前落盘数据下无法精确计算，返回 unavailable，
+ *   绝不伪造精确值；
+ * - 工具时间按 tool_use.id ↔ tool_result.tool_use_id 配对，因落盘时间戳
+ *   不保证精确，一律标 estimated；
+ * - 带 fork 继承标记的消息整段跳过，避免父/子会话聚合重复计时。
+ */
+/**
+ * 读取会话消息（JSONL 逐行解析）。
+ *
+ * 文件不存在或读取失败返回 undefined——**不吞成空数组**，否则「没有消息」与
+ * 「读不到」在界面上无法区分。
+ */
+function readSessionMessages(sessionId: string): SDKMessage[] | undefined {
+  const filePath = getAgentSessionMessagesPath(sessionId)
+  if (!existsSync(filePath)) return undefined
+
+  let lines: string[]
+  try {
+    lines = readFileSync(filePath, 'utf-8').split('\n')
+  } catch {
+    return undefined
+  }
+
+  const messages: SDKMessage[] = []
+  for (const line of lines) {
+    if (!line.trim()) continue
+    try {
+      messages.push(JSON.parse(line) as SDKMessage)
+    } catch {
+      continue
+    }
+  }
+  return messages
+}
+
+export function getSessionTimingSummary(
+  sessionId: string,
+  opts: { includeInherited?: boolean } = {},
+): SessionTimingReport | undefined {
+  const messages = readSessionMessages(sessionId)
+  if (!messages) return undefined
+
+  const timing = computeSessionTiming(messages, { skipInherited: !opts.includeInherited })
+  return toSessionTimingReport(timing)
+}
+
+/**
+ * 读取会话耗时快照（issue #43 的 IPC 出口）。
+ *
+ * 与 `getSessionTimingSummary` 的差别：把「没有可统计的消息」与「读取失败」显式建模，
+ * 让渲染层能显示可访问的空态/错误态，而不是一块没有任何解释的空白。
+ *
+ * `readMessages` 可注入：单元测试不需要往用户主目录写真实会话文件。
+ */
+export function getSessionTimingSnapshot(
+  sessionId: string,
+  readMessages: (id: string) => SDKMessage[] | undefined = readSessionMessages,
+): SessionTimingSnapshot {
+  if (!sessionId) return { sessionId, status: 'error', reason: '缺少会话 ID' }
+
+  let messages: SDKMessage[] | undefined
+  try {
+    messages = readMessages(sessionId)
+  } catch (error) {
+    return {
+      sessionId,
+      status: 'error',
+      reason: error instanceof Error ? error.message : '读取会话耗时失败',
+    }
+  }
+
+  if (!messages || messages.length === 0) {
+    return { sessionId, status: 'no-data', reason: '该会话还没有可统计的消息' }
+  }
+
+  const timing = computeSessionTiming(messages, { skipInherited: true })
+  const report = toSessionTimingReport(timing)
+  if (report.detail.turnCount === 0) {
+    // 有消息但没有 result：既没有活跃执行时间也谈不上自然时长，明确告知未知。
+    return {
+      sessionId,
+      status: 'no-data',
+      reason: '该会话还没有完成任何一轮执行，暂时没有可用的耗时口径',
+    }
+  }
+
+  return { sessionId, status: 'ready', report }
 }

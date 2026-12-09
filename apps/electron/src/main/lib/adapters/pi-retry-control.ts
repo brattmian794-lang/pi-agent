@@ -1,4 +1,12 @@
 import type { RetryAttempt } from '@proma/shared'
+import {
+  INSUFFICIENT_BALANCE_PATTERN,
+  MODEL_NO_CHANNEL_PATTERN,
+  MODEL_NOT_FOUND_PATTERN,
+  extractRequestIdFromText,
+  isGatewayBackendUnavailableError,
+  isRequestConversionFailedError,
+} from '../error-patterns'
 
 /** 前 N 次 Pi native retry 不通知 UI，与 Claude runtime 的自动恢复体验保持一致。 */
 export const PI_RETRY_VISIBILITY_THRESHOLD = 5
@@ -123,4 +131,128 @@ export function mapPiNativeRetryEvent(
     ...metadata,
     attemptData: retryAttempt(event, timestamp, error),
   }]
+}
+
+/**
+ * 确定性错误的停止判定（#41 / #6 / #9）。
+ *
+ * 这类失败重试不会改变结果：上游请求转换未实现、当前分组没有可用渠道、模型不可用、账户余额不足。
+ * Pi 的 native retry 以状态码（400/500/503…）和错误文本作为可重试信号，会把它们一路重放到
+ * `PI_NATIVE_MAX_RETRIES`（当前 14 次、约 9 分钟）上限，用户侧只表现为长时间无响应。
+ *
+ * #39 的网关后端故障（PostgreSQL DNS/TCP/TLS/查询链路）是**瞬时**错误，必须显式排除，
+ * 继续走有上限的指数退避——否则一次数据库抖动就会被当成本轮永久失败。
+ */
+export interface PiDeterministicRetryStop {
+  /** 错误类别，写入 retry 诊断的 `attemptData.errorCategory` */
+  errorCategory: string
+  /** 上游显式返回的 request ID；未返回时为 `undefined`（绝不伪造） */
+  requestId?: string
+  /** 面向用户的类别名，用于停止原因文案 */
+  label: string
+}
+
+/**
+ * 判定某条上游错误是否属于「重试不会改变结果」的确定性失败。
+ *
+ * 判定顺序与 `mapAgentErrorToTypedError` 的类别优先级一致，避免同一段文本命中多个类别时漂移。
+ */
+export function classifyDeterministicRetryStop(
+  errorMessage: string | undefined,
+): PiDeterministicRetryStop | undefined {
+  if (!errorMessage) return undefined
+  // #39：网关后端基础设施故障是瞬时错误，保留有上限的指数退避重试。
+  if (isGatewayBackendUnavailableError(errorMessage)) return undefined
+
+  const requestId = extractRequestIdFromText(errorMessage)
+  const withRequestId = requestId === undefined ? {} : { requestId }
+
+  if (isRequestConversionFailedError(errorMessage)) {
+    return { ...withRequestId, errorCategory: 'agent_provider_not_supported', label: '上游请求转换未实现' }
+  }
+  if (MODEL_NO_CHANNEL_PATTERN.test(errorMessage)) {
+    return { ...withRequestId, errorCategory: 'model_no_channel', label: '当前分组没有可用渠道' }
+  }
+  if (MODEL_NOT_FOUND_PATTERN.test(errorMessage)) {
+    return { ...withRequestId, errorCategory: 'invalid_model', label: '模型不可用' }
+  }
+  if (INSUFFICIENT_BALANCE_PATTERN.test(errorMessage)) {
+    return { ...withRequestId, errorCategory: 'insufficient_balance', label: '账户余额不足' }
+  }
+  return undefined
+}
+
+/**
+ * 构造「自动重试已停止」的 retry 终态事件。
+ *
+ * `errorCategory` 与 `requestId` 落在 `attemptData` 上（既有 `RetryAttempt` 预留字段），
+ * 因此不需要给 renderer 新增 status 值即可进入现有 AgentError/retry 诊断。
+ */
+export function createPiRetryStopUpdate(
+  event: PiNativeRetryEvent,
+  context: PiRetryEventContext,
+  stop: PiDeterministicRetryStop,
+  timestamp = Date.now(),
+): PiRetryUpdate {
+  const stopReason = `已停止自动重试：${stop.label}（确定性错误，重试不会改变结果）`
+  return {
+    status: 'failed',
+    ...retryMetadata(event, context),
+    attemptData: {
+      // 保留上游原文作为 errorMessage，reason 说明本次为何不再重试。
+      ...retryAttempt(event, timestamp, event.errorMessage ?? stopReason),
+      reason: stopReason,
+      errorCategory: stop.errorCategory,
+      ...(stop.requestId === undefined ? {} : { requestId: stop.requestId }),
+    },
+  }
+}
+
+/** 确定性错误的重试停止器：把「何时中止」与「SDK 事件时序」的耦合收敛到一处。 */
+export interface PiDeterministicRetryController {
+  /** `auto_retry_start`：命中确定性错误时返回停止信息，并在退避开始后中止 native retry。 */
+  handleRetryStart(event: PiNativeRetryEvent): PiDeterministicRetryStop | undefined
+  /** `auto_retry_end`：取走本轮的停止信息；未命中过停止时返回 `undefined`（每次只返回一次）。 */
+  takeStoppedRetry(): PiDeterministicRetryStop | undefined
+}
+
+export interface PiDeterministicRetryControllerOptions {
+  /** 真实的 `session.abortRetry()`；只在退避真正开始后调用才生效。 */
+  abortRetry: () => void
+  /** 中止失败时的告警出口（默认 `console.warn`），测试可替换以断言异常被吞掉。 */
+  warn?: (message: string, error: unknown) => void
+  /** 延迟执行器（默认 `queueMicrotask`）；用于把中止推迟到 SDK 创建退避 controller 之后。 */
+  schedule?: (task: () => void) => void
+}
+
+export function createPiDeterministicRetryController(
+  options: PiDeterministicRetryControllerOptions,
+): PiDeterministicRetryController {
+  const { abortRetry, warn, schedule = queueMicrotask } = options
+  let stopped: PiDeterministicRetryStop | undefined
+
+  return {
+    handleRetryStart(event) {
+      const stop = classifyDeterministicRetryStop(event.errorMessage)
+      if (!stop) return undefined
+      // 同一次停止可能因事件重放被多次通知：只登记首个类别、只调度一次中止。
+      if (stopped) return stopped
+      stopped = stop
+      // SDK 在 emit(auto_retry_start) 之后才创建退避用的 AbortController，
+      // 同步调用 abortRetry() 是空操作，因此必须推迟到退避开始后再中止。
+      schedule(() => {
+        try {
+          abortRetry()
+        } catch (error) {
+          warn?.('[Pi SDK] 停止确定性错误重试失败:', error)
+        }
+      })
+      return stop
+    },
+    takeStoppedRetry() {
+      const current = stopped
+      stopped = undefined
+      return current
+    },
+  }
 }

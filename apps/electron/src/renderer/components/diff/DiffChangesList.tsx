@@ -12,7 +12,7 @@ import { cn } from '@/lib/utils'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { FileTypeIcon } from '@/components/file-browser/FileTypeIcon'
 import { agentDiffUnseenFilesAtom, agentDiffDataAtom, agentNonGitFileChangesAtom, agentSelectedWorktreeAtom, agentSessionsAtom, workspaceGitDiffRefreshVersionAtom } from '@/atoms/agent-atoms'
-import type { ChangedFileEntry, ChangedFileStatus, ChangeSource, UntrackedFileEntry, WorktreeInfo } from '@proma/shared'
+import type { ChangedFileEntry, ChangedFileStatus, ChangeSource, GitScanProgress, GitScanProgressEvent, UntrackedFileEntry, WorktreeInfo } from '@proma/shared'
 import { WorktreeSelector } from './WorktreeSelector'
 import { groupSessionFileChanges, arePathsEqual } from '@/lib/session-file-changes'
 import { detectIsWindows } from '@/lib/platform'
@@ -20,6 +20,79 @@ import type { SessionFileChange } from '@/lib/session-file-changes'
 import { buildDiffFileTree } from './diff-file-tree'
 import type { DiffFileTreeNode } from './diff-file-tree'
 import { collectDiffChangeSources, DIFF_CHANGE_SOURCE_CONFIG } from './diff-change-sources'
+
+// ===== Git 扫描进度（issue #45） =====
+//
+// 大工作区（数千个未追踪文件）下一次扫描可持续数秒；没有进度时「加载中…」是一块
+// 无信息的空白，用户无法判断是在扫描还是卡死。进度只展示阶段与文件规模，
+// **绝不展示本机绝对 gitRoot**。
+
+/** 扫描耗时的短格式：1 秒以下用毫秒，以上保留一位小数。 */
+function formatScanDuration(ms: number): string {
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`
+}
+
+/**
+ * 扫描进度的可见文案：阶段 + 已变更数 + 未追踪总数 + 已处理数。
+ */
+export function formatGitScanProgress(progress: GitScanProgress): string {
+  const duration = progress.durationMs === undefined ? '' : ` · 解析耗时 ${formatScanDuration(progress.durationMs)}`
+  if (progress.phase === 'untracked') {
+    return `正在统计未追踪文件：${progress.processedUntrackedFiles ?? 0}/${progress.untrackedFiles} · 变更 ${progress.changedFiles} 个文件`
+  }
+  return `已解析仓库变更：变更 ${progress.changedFiles} 个文件 · 未追踪 ${progress.untrackedFiles} 个${duration}`
+}
+
+/** 扫描进度状态：progress 为 null 表示当前没有进行中的扫描。 */
+export interface GitScanProgressState {
+  progress: GitScanProgress | null
+  /** 本轮扫描是否已进入未追踪统计阶段（用于丢弃倒退事件） */
+  sawUntracked: boolean
+}
+
+export const INITIAL_GIT_SCAN_PROGRESS_STATE: GitScanProgressState = {
+  progress: null,
+  sawUntracked: false,
+}
+
+/**
+ * 进度事件归约：丢弃其他会话与倒退阶段的陈旧事件。
+ *
+ * 阶段只可能前进（scan → untracked）。切换到同一会话的新一轮扫描或旧扫描的尾部
+ * 事件后到时，`scan` 会「倒退」覆盖 `untracked` 的进度，因此一旦见过 untracked
+ * 就忽略后续 scan，避免界面从「30/60」回退成「已解析仓库变更」。
+ */
+export function reduceGitScanProgress(
+  state: GitScanProgressState,
+  event: GitScanProgressEvent,
+  sessionId: string,
+): GitScanProgressState {
+  if (!event || event.sessionId !== sessionId) return state
+  const { progress } = event
+  if (!progress || (progress.phase === 'scan' && state.sawUntracked)) return state
+  return {
+    progress,
+    sawUntracked: state.sawUntracked || progress.phase === 'untracked',
+  }
+}
+
+/**
+ * 订阅扫描进度并按会话过滤；返回退订函数。
+ *
+ * `subscribe` 默认走 preload 桥（`onGitScanProgress`）；测试注入假实现即可验证
+ * 「过滤其他会话」与「卸载退订」，不需要 DOM。
+ */
+export function subscribeGitScanProgress(
+  sessionId: string,
+  onProgress: (progress: GitScanProgress) => void,
+  subscribe: (listener: (event: GitScanProgressEvent) => void) => () => void = (listener) =>
+    window.electronAPI.onGitScanProgress(listener),
+): () => void {
+  return subscribe((event) => {
+    if (!event || event.sessionId !== sessionId) return
+    onProgress(event.progress)
+  })
+}
 
 interface GitFileEntry {
   filePath: string
@@ -151,6 +224,10 @@ export const DiffChangesList = React.memo(function DiffChangesList({
   const [searchQuery, setSearchQuery] = React.useState('')
   /** 单调递增的 fetch 序号，用于丢弃乱序到达的旧响应 */
   const fetchSeqRef = React.useRef(0)
+  /** 本轮扫描的进度事件归约状态（切换会话/新一轮扫描时重置） */
+  const scanStateRef = React.useRef<GitScanProgressState>(INITIAL_GIT_SCAN_PROGRESS_STATE)
+  /** 当前可见的扫描进度；null 表示没有进行中的扫描，不显示任何进度行 */
+  const [scanProgress, setScanProgress] = React.useState<GitScanProgress | null>(null)
 
   // eslint-disable-next-line react-hooks/exhaustive-deps -- only reset state on cache key switch, not on every diffDataMap update
   React.useEffect(() => {
@@ -160,6 +237,9 @@ export const DiffChangesList = React.memo(function DiffChangesList({
     setUntrackedFiles(nextCached?.untrackedFiles ?? [])
     setIsGitRepo(nextCached?.isGitRepo ?? true)
     setHasFetched(nextCached !== undefined)
+    // 切换会话/目录后旧扫描的进度一律作废：缓存命中时不应显示陈旧进度
+    scanStateRef.current = INITIAL_GIT_SCAN_PROGRESS_STATE
+    setScanProgress(null)
   }, [diffCacheKey])
 
   // Agent 本轮刚修改但尚未查看的文件
@@ -182,6 +262,9 @@ export const DiffChangesList = React.memo(function DiffChangesList({
   const fetchChanges = React.useCallback(async () => {
     if (!dirPath && !worktreeMode) return
     const requestId = ++fetchSeqRef.current
+    // 新一轮扫描开始：先清空上一轮的进度，避免把旧阶段当成本轮状态
+    scanStateRef.current = INITIAL_GIT_SCAN_PROGRESS_STATE
+    setScanProgress(null)
     try {
       const result = worktreeMode
         ? await window.electronAPI.getWorktreeChanges(worktreeMode.path, worktreeMode.baseBranch, sessionId)
@@ -200,12 +283,33 @@ export const DiffChangesList = React.memo(function DiffChangesList({
       if (requestId !== fetchSeqRef.current) return
       setIsGitRepo(true)
       setHasFetched(true)
+    } finally {
+      // 扫描已结束（成功、失败或被新请求取代）：进度行必须消失，不能残留成假状态
+      if (requestId === fetchSeqRef.current) {
+        scanStateRef.current = INITIAL_GIT_SCAN_PROGRESS_STATE
+        setScanProgress(null)
+      }
     }
   }, [dirPath, sessionPath, workspaceFilesPath, extraPaths, sessionId, setDiffDataMap, worktreeMode, diffCacheKey])
 
   React.useEffect(() => {
     fetchChanges()
   }, [fetchChanges, refreshVersion, workspaceGitDiffRefreshVersion])
+
+  // Git 扫描进度（issue #45）：只接收本会话事件，阶段只前进不后退；
+  // 卸载时退订，避免切换会话后仍被上一会话的扫描事件唤醒。
+  React.useEffect(() => {
+    return subscribeGitScanProgress(sessionId, (progress) => {
+      const next = reduceGitScanProgress(
+        scanStateRef.current,
+        { sessionId, progress },
+        sessionId,
+      )
+      if (next === scanStateRef.current) return
+      scanStateRef.current = next
+      setScanProgress(next.progress)
+    })
+  }, [sessionId])
 
   // 窗口聚焦刷新已统一在 useGlobalAgentListeners 中处理（递增 refreshVersion）
 
@@ -343,6 +447,16 @@ export const DiffChangesList = React.memo(function DiffChangesList({
           <p className="text-[12px] text-center">
             {isGitRepo ? (hasFetched ? '没有文件改动' : '加载中…') : '当前目录不是 Git 仓库，或暂无文件改动'}
           </p>
+          {/* 大工作区扫描进度：阶段 + 规模，不含本机绝对路径；无进度时不占位 */}
+          {scanProgress && (
+            <p
+              role="status"
+              aria-live="polite"
+              className="mt-1 max-w-full px-2 text-center text-[11px] tabular-nums text-muted-foreground/80"
+            >
+              {formatGitScanProgress(scanProgress)}
+            </p>
+          )}
         </div>
       )}
       {hasGitChanges && isEmpty && (

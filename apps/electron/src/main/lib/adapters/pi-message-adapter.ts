@@ -10,8 +10,48 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core'
 import type { AssistantMessage, ToolResultMessage, UserMessage } from '@earendil-works/pi-ai/compat'
 import type { SDKAssistantMessage, SDKMessage } from '@proma/shared'
 import type { RuntimeGuardResultOverride } from '../agent-runtime-guards'
-import { isMalformedResponseError, isTransientNetworkError } from '../error-patterns'
+import {
+  PI_STREAM_DIAGNOSTICS_MARKER,
+  appendPiStreamTruncationDiagnostics,
+  isPiStreamTruncationError,
+  type PiStreamTruncationDiagnostics,
+} from '../agent-error-utils'
+import {
+  classifyUpstreamError,
+  isGatewayBackendUnavailableError,
+  isMalformedResponseError,
+  isModelNotFoundError,
+  isRequestConversionFailedError,
+  isTransientNetworkError,
+} from '../error-patterns'
 import { sanitizeToolResultImageContent } from '../image-content-validation'
+
+/**
+ * 落盘时间戳来源（`_createdAtSource`），决定导出层能否把 `_createdAt` 当成原始事件时间。
+ * - pi-event：Pi 原始事件时间（UserMessage/AssistantMessage/ToolResultMessage.timestamp）；
+ * - persist-time：消息落盘时刻，仅用于上游没有给原始时间的消息（result / 合成消息）。
+ */
+export type PersistedTimestampSource = 'pi-event' | 'persist-time'
+
+/**
+ * 读取 Pi 消息上的原始事件时间（Unix ms）。
+ *
+ * Pi 的三种消息都带 `timestamp`：user/assistant 是事件开始时刻，toolResult 是结果产生时刻。
+ * 非法值返回 undefined —— 宁可标记不可用，也不伪造一个上游时间。
+ */
+function readPiTimestamp(message: { timestamp?: unknown }): number | undefined {
+  const value = message.timestamp
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/**
+ * 读取 Pi ToolResultMessage.durationMs：工具执行的精确耗时（单调时钟测量）。
+ * 非法值返回 undefined，绝不退化成 0ms。
+ */
+function readPiToolDurationMs(message: { durationMs?: unknown }): number | undefined {
+  const value = message.durationMs
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
 
 function getPiEditItems(input: Record<string, unknown>): Array<Record<string, unknown>> {
   return Array.isArray(input.edits)
@@ -207,6 +247,31 @@ function usageFromAssistant(message: AssistantMessage): {
   }
 }
 
+/**
+ * 把 Pi 终态错误文案分类为 `SDKMessage.error.errorType`（#1–#10）。
+ *
+ * 历史实现只有三选一（malformed → service_error / 瞬时网络 → network_error / 其余 provider_error），
+ * 于是所有 403/400/503 model_not_found/content_filter/未配对工具调用在**入口**就被抹成
+ * provider_error，下游只能笼统显示「服务繁忙」。这里改为按上游显式文案逐类分类：
+ * 分类结果既是给用户看的具体原因，也是 agent-error-utils 映射层的输入。
+ *
+ * 顺序要求：网关后端故障（#39）与请求转换失败（#41）必须先于上游拒绝类判定，
+ * 否则它们会先被 500 语义吞掉；上游拒绝类必须先于 malformed/网络兜底。
+ */
+function classifyPiErrorMessage(errorMessage: string): string {
+  // #40：流在 terminal response 前结束优先于一切网络/兜底分类，否则会被吞成「服务繁忙」
+  if (isPiStreamTruncationError(errorMessage)) return 'stream_truncated'
+  if (isGatewayBackendUnavailableError(errorMessage)) return 'gateway_backend_unavailable'
+  if (isRequestConversionFailedError(errorMessage)) return 'agent_provider_not_supported'
+  const upstreamCategory = classifyUpstreamError(errorMessage)
+  if (upstreamCategory) return upstreamCategory
+  // 只带 model_not_found 错误码、没有「无可用渠道」文案：沿用既有「模型不可用」映射（同样不可重试）
+  if (isModelNotFoundError(errorMessage)) return 'model_not_found'
+  if (isMalformedResponseError(errorMessage)) return 'service_error'
+  if (isTransientNetworkError(errorMessage)) return 'network_error'
+  return 'provider_error'
+}
+
 // 说明：本函数产出的消息 parent_tool_use_id 恒为 null。Pi 的事件模型（AgentEvent）不存在
 // 子代理/sidechain 概念，AgentMessage 也无父子关联字段，故 pi 会话的所有消息都是主线。
 // 渲染层（SDKMessageRenderer 的 childBlocksMap/agentToolIds 分组）不是死代码：迁移前用旧
@@ -222,6 +287,8 @@ export function convertPiMessage(
 
   if (message.role === 'user') {
     const user = message as UserMessage
+    // 原始事件时间直接透传（#44）：落盘后用 _createdAtSource 区分「Pi 原始时间」与「落盘时刻」。
+    const createdAt = readPiTimestamp(user)
     return {
       type: 'user',
       message: {
@@ -230,6 +297,7 @@ export function convertPiMessage(
       parent_tool_use_id: null,
       session_id: sessionId,
       uuid: options.uuid ?? randomUUID(),
+      ...(createdAt !== undefined && { _createdAt: createdAt, _createdAtSource: 'pi-event' as const }),
     } as unknown as SDKMessage
   }
 
@@ -238,11 +306,9 @@ export function convertPiMessage(
     // 只有 stopReason === 'error' 才把 errorMessage 提升为终态 error 字段；
     // 其它终态即使带 errorMessage 也只记录日志，避免误报失败。
     const isTerminalError = assistant.stopReason === 'error'
-    const errorType = assistant.errorMessage && isMalformedResponseError(assistant.errorMessage)
-      ? 'service_error'
-      : assistant.errorMessage && isTransientNetworkError(assistant.errorMessage)
-        ? 'network_error'
-        : 'provider_error'
+    const errorType = assistant.errorMessage ? classifyPiErrorMessage(assistant.errorMessage) : 'provider_error'
+    // assistant.timestamp 是「请求开始」时刻，比整轮 streamStartedAt 精确，直接透传（#44）。
+    const createdAt = readPiTimestamp(assistant)
     if (assistant.errorMessage && !isTerminalError) {
       console.warn(
         `[pi-adapter] 忽略非终态 errorMessage（stopReason=${assistant.stopReason}）: ${assistant.errorMessage}`,
@@ -271,6 +337,7 @@ export function convertPiMessage(
       parent_tool_use_id: null,
       session_id: sessionId,
       uuid: options.uuid ?? randomUUID(),
+      ...(createdAt !== undefined && { _createdAt: createdAt, _createdAtSource: 'pi-event' as const }),
       ...(assistant.errorMessage && isTerminalError && {
         error: { message: assistant.errorMessage, errorType },
       }),
@@ -280,6 +347,10 @@ export function convertPiMessage(
 
   if (message.role === 'toolResult') {
     const toolResult = message as ToolResultMessage
+    // timestamp 是结果产生时刻，durationMs 是工具执行的精确耗时（单调时钟）。
+    // 两者都透传到落盘消息，导出侧就能按 toolCallId 直接取精确耗时，不必再拿相邻消息相减（#44）。
+    const createdAt = readPiTimestamp(toolResult)
+    const toolDurationMs = readPiToolDurationMs(toolResult)
     return {
       type: 'user',
       message: {
@@ -294,10 +365,54 @@ export function convertPiMessage(
       parent_tool_use_id: null,
       session_id: sessionId,
       uuid: randomUUID(),
+      ...(createdAt !== undefined && { _createdAt: createdAt, _createdAtSource: 'pi-event' as const }),
+      ...(toolDurationMs !== undefined && { _toolDurationMs: toolDurationMs }),
     } as unknown as SDKMessage
   }
 
   return null
+}
+
+/** 落盘时间戳补全选项。 */
+export interface PersistTimestampOptions {
+  /** 落盘时刻（Unix ms）；只用于**没有原始事件时间**的消息，缺省取一次 Date.now()。 */
+  now?: number
+  /** 本轮 Agent 活跃耗时（毫秒），只附加到 result 消息的 _durationMs。 */
+  durationMs?: number
+}
+
+/**
+ * 为缺少原始事件时间的消息补落盘时刻，绝不改写已有 `_createdAt`（#44）。
+ *
+ * 经过本函数后，落盘数据里的时间只有三种可区分来源：
+ * - `_createdAtSource: 'pi-event'`：convertPiMessage 透传的 Pi 原始事件时间（精确）；
+ * - `_createdAtSource: 'persist-time'`：本函数补的落盘时刻（上游没给原始时间，如 result）；
+ * - 没有 `_createdAt`：连落盘时刻都没有，导出层必须标为不可用。
+ *
+ * `now` 是「落盘时刻」，同一批被补齐的消息共享同一个值是事实而非抹平：
+ * 带原始时间的消息一条都不会被覆盖，因此同一轮里不同事件的时间不会被改成同一个 now。
+ */
+export function stampPersistedTimestamps(
+  messages: SDKMessage[],
+  options: PersistTimestampOptions = {},
+): SDKMessage[] {
+  const now = options.now ?? Date.now()
+  return messages.map((message) => {
+    const record = message as Record<string, unknown>
+    const hasCreatedAt = typeof record._createdAt === 'number'
+    if (message.type === 'result') {
+      const hasDuration = typeof record._durationMs === 'number'
+      const needDuration = !hasDuration && options.durationMs != null
+      if (hasCreatedAt && !needDuration) return message
+      return {
+        ...message,
+        ...(hasCreatedAt ? {} : { _createdAt: now, _createdAtSource: 'persist-time' as const }),
+        ...(needDuration ? { _durationMs: options.durationMs } : {}),
+      } as unknown as SDKMessage
+    }
+    if (hasCreatedAt) return message
+    return { ...message, _createdAt: now, _createdAtSource: 'persist-time' as const } as unknown as SDKMessage
+  })
 }
 
 export function hasToolResult(message: SDKMessage): boolean {
@@ -337,4 +452,73 @@ export function convertResultMessage(
     errors: override?.errors ?? (assistantError ? [assistantError] : undefined),
     session_id: sessionId,
   } as unknown as SDKMessage
+}
+
+// ============================================================================
+// #40 流截断：诊断内联与「已请求但未执行」的工具调用
+// ============================================================================
+
+/**
+ * 把流截断诊断附加到已转换的 SDK 错误消息上（#40）。
+ *
+ * 为什么改消息而不是只给 TypedError.details：
+ * - 这条消息会写进会话 JSONL（用户可导出、可回看），诊断必须随消息落盘；
+ * - `mapAgentErrorToTypedError` 在渲染层与编排层都只拿到错误字符串；
+ * - `agent-error-utils` 的解析器认 `[流截断诊断]` 标记，附加与解析是同一份契约。
+ *
+ * 已含标记时不重复附加（`appendPiStreamTruncationDiagnostics` 内幂等）。
+ */
+export function attachPiStreamTruncationDiagnostics(
+  message: SDKMessage,
+  baseErrorMessage: string,
+  diagnostics: PiStreamTruncationDiagnostics,
+): SDKMessage {
+  // 幂等：消息里已有诊断块时不再附加（否则重复附加会用新诊断覆盖旧块，等于改写历史）
+  const existingMessage = message.type === 'assistant'
+    ? (message as SDKAssistantMessage).error?.message
+    : message.type === 'result'
+      ? (message as unknown as { errors?: string[] }).errors?.[0]
+      : undefined
+  if (existingMessage?.includes(PI_STREAM_DIAGNOSTICS_MARKER)) return message
+
+  const enriched = appendPiStreamTruncationDiagnostics(baseErrorMessage, diagnostics)
+  if (message.type === 'assistant') {
+    const assistant = message as SDKAssistantMessage
+    if (!assistant.error) return message
+    return { ...assistant, error: { ...assistant.error, message: enriched } } as unknown as SDKMessage
+  }
+  if (message.type === 'result') {
+    const record = message as unknown as { errors?: string[] }
+    const errors = Array.isArray(record.errors) && record.errors.length > 0 ? record.errors : [baseErrorMessage]
+    return { ...message, errors: [enriched, ...errors.slice(1)] } as unknown as SDKMessage
+  }
+  return message
+}
+
+/** 已请求但未执行的工具调用（#40：截断可能发生在参数写到一半）。 */
+export interface PiUnexecutedToolCall {
+  toolCallId: string
+  toolName: string
+}
+
+/**
+ * 收集 assistant 消息里「已请求但没有执行」的工具调用。
+ *
+ * 只有 `executedToolCallIds` 之外的才是未执行：Pi 的 tool_execution_start 一旦发生，
+ * 该调用的副作用就已经开始，不能当成「未执行」补终态。
+ */
+export function collectUnexecutedToolCalls(
+  message: AssistantMessage,
+  executedToolCallIds: ReadonlySet<string>,
+): PiUnexecutedToolCall[] {
+  if (!message || typeof message !== 'object' || !Array.isArray(message.content)) return []
+  const refs: PiUnexecutedToolCall[] = []
+  for (const block of message.content) {
+    if (!block || typeof block !== 'object' || block.type !== 'toolCall') continue
+    const toolCallId = typeof block.id === 'string' ? block.id : undefined
+    if (!toolCallId || executedToolCallIds.has(toolCallId)) continue
+    const toolName = typeof block.name === 'string' && block.name.length > 0 ? block.name : 'tool'
+    refs.push({ toolCallId, toolName })
+  }
+  return refs
 }

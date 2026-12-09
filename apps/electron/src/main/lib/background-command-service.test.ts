@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { BackgroundCommandService } from './background-command-service'
+import { BackgroundCommandService, type BackgroundCommandResourceRecord } from './background-command-service'
 import { BackgroundCommandStore } from './background-command-store'
 import type { BackgroundCommandExecution, BackgroundCommandExecutionInput } from './background-command-executor'
 
@@ -160,4 +160,170 @@ it('Given 用户停止仍在进行 When 应用退出 Then 等待原停止请求�
   await shutdown
   expect(closed).toBe(true)
   expect(service.list('a')[0]!.status).toBe('stopped')
+})
+
+describe('重量级验证的并发护栏与资源记录', () => {
+  it('Given 同会话依次启动两条命令 When 一条正常退出、一条失败 Then 记录并发数、峰值、退出码与资源信息', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'proma-background-concurrency-'))
+    try {
+      const records: BackgroundCommandResourceRecord[] = []
+      const children: ReturnType<typeof fixture>[] = []
+      const service = new BackgroundCommandService({
+        logDirectory: directory,
+        recordResource: (record) => records.push(record),
+        execute: (input) => { const child = fixture(); children.push(child); return child.execute(input) },
+      })
+      const firstStarting = service.start('a', request)
+      children[0]!.ready()
+      const first = await firstStarting
+      const secondStarting = service.start('a', request)
+      children[1]!.ready()
+      await secondStarting
+
+      const starts = records.filter((record) => record.phase === 'start')
+      expect(starts.map((record) => record.concurrency)).toEqual([1, 2])
+      expect(starts[starts.length - 1]!.peakConcurrency).toBe(2)
+      expect(starts[0]!.concurrencyLimit).toBe(12)
+      expect(starts.every((record) => record.rssMb > 0 && Number.isInteger(record.activeResourceCount))).toBe(true)
+
+      children[1]!.exit({ exitCode: 0 })
+      children[0]!.exit({ exitCode: 7 })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const ends = records.filter((record) => record.phase === 'end')
+      expect(ends).toHaveLength(2)
+      const failedEnd = ends.find((record) => record.commandId === first.id)!
+      expect(failedEnd.exitCode).toBe(7)
+      expect(failedEnd.durationMs).toBeGreaterThanOrEqual(0)
+      expect(failedEnd.activeResourceCount).toBeGreaterThanOrEqual(-1)
+      expect(service.list('a').map((command) => command.status)).toEqual(['exited', 'failed'])
+
+      // shutdown 会等日志落盘，因此可直接断言并发与退出码记录已经写进日志文件。
+      await service.shutdown()
+      const log = await readFile(join(directory, `proma-background-${first.id}.log`), 'utf8')
+      expect(log).toContain('# concurrency: 1 (peak 2, limit 12)')
+      expect(log).toContain('# exitCode: 7')
+    } finally { await rm(directory, { recursive: true, force: true }) }
+  })
+
+  it('Given 受控并发上限为 1 When 启动第二条命令 Then 拒绝启动、不派生进程且不产生新的并发记录', async () => {
+    const records: BackgroundCommandResourceRecord[] = []
+    const children: ReturnType<typeof fixture>[] = []
+    const service = new BackgroundCommandService({
+      maxConcurrentCommands: 1,
+      recordResource: (record) => records.push(record),
+      execute: (input) => { const child = fixture(); children.push(child); return child.execute(input) },
+    })
+    const starting = service.start('a', request)
+    children[0]!.ready()
+    await starting
+    await expect(service.start('a', request)).rejects.toThrow('最多同时运行 1 条后台命令')
+    expect(children).toHaveLength(1)
+    expect(records).toHaveLength(1)
+    expect(records[0]!.concurrencyLimit).toBe(1)
+    await service.shutdown()
+    expect(() => new BackgroundCommandService({ maxConcurrentCommands: 0 })).toThrow(RangeError)
+  })
+
+  it('Given 应用退出时仍有运行中命令 When 关闭服务 Then 日志流关闭并记录退出码与资源信息', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'proma-background-teardown-'))
+    try {
+      const records: BackgroundCommandResourceRecord[] = []
+      const child = fixture()
+      const service = new BackgroundCommandService({
+        logDirectory: directory,
+        recordResource: (record) => records.push(record),
+        execute: child.execute,
+      })
+      const starting = service.start('a', request)
+      child.ready()
+      const command = await starting
+      await service.shutdown()
+      expect(service.list('a')[0]!.status).toBe('stopped')
+      const log = await readFile(join(directory, `proma-background-${command.id}.log`), 'utf8')
+      expect(log).toContain('# exitCode: 143')
+      expect(log).toMatch(/# resource: rss=\d+MB, activeResources=-?\d+/)
+      expect(records.filter((record) => record.phase === 'end')).toHaveLength(1)
+      // 兜底关闭是幂等的：重复 shutdown 不抛错、不重复记录、不残留待关闭日志。
+      await service.shutdown()
+      expect(records.filter((record) => record.phase === 'end')).toHaveLength(1)
+    } finally { await rm(directory, { recursive: true, force: true }) }
+  })
+
+  it('Given 会话内两条命令仍在运行 When 终止该会话全部命令 Then 两条都转为已停止且各只发一次停止信号', async () => {
+    const children: ReturnType<typeof fixture>[] = []
+    const service = new BackgroundCommandService({
+      maxConcurrentCommands: 4,
+      recordResource: () => { /* 本用例只关心终态 */ },
+      execute: (input) => { const child = fixture(); children.push(child); return child.execute(input) },
+    })
+    const firstStarting = service.start('a', request)
+    children[0]!.ready()
+    await firstStarting
+    const secondStarting = service.start('a', request)
+    children[1]!.ready()
+    await secondStarting
+    await service.stopAllForSession('a')
+    expect(service.list('a').map((command) => command.status)).toEqual(['stopped', 'stopped'])
+    expect(children.map((child) => child.attempts)).toEqual([1, 1])
+    await service.shutdown()
+  })
+})
+
+describe('验证档位记录（test:changed / test:targeted / test:full）', () => {
+  it('Given 带档位的验证命令 When 启动并退出 Then 档位进入命令状态、资源记录与命令日志', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'proma-background-tier-'))
+    try {
+      const records: BackgroundCommandResourceRecord[] = []
+      const children: ReturnType<typeof fixture>[] = []
+      const service = new BackgroundCommandService({
+        logDirectory: directory,
+        recordResource: (record) => records.push(record),
+        execute: (input) => { const child = fixture(); children.push(child); return child.execute(input) },
+      })
+      const starting = service.start('a', { ...request, verificationTier: 'full' })
+      children[0]!.ready()
+      const command = await starting
+      expect(command.verificationTier).toBe('full')
+      expect(service.list('a')[0]!.verificationTier).toBe('full')
+      expect(records[0]!.verificationTier).toBe('full')
+
+      children[0]!.exit({ exitCode: 1 })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(records.filter((record) => record.phase === 'end')[0]!.verificationTier).toBe('full')
+      expect(service.list('a')[0]!.status).toBe('failed')
+
+      await service.shutdown()
+      const log = await readFile(join(directory, `proma-background-${command.id}.log`), 'utf8')
+      expect(log).toContain('# verificationTier: full')
+    } finally { await rm(directory, { recursive: true, force: true }) }
+  })
+
+  it('Given 普通命令（不带档位）When 启动 Then 不产生档位字段，避免把非验证命令算进分层统计', async () => {
+    const records: BackgroundCommandResourceRecord[] = []
+    const child = fixture()
+    const service = new BackgroundCommandService({ recordResource: (record) => records.push(record), execute: child.execute })
+    const starting = service.start('a', request)
+    child.ready()
+    const command = await starting
+    expect(command.verificationTier).toBeUndefined()
+    expect(records[0]).not.toHaveProperty('verificationTier')
+    await service.shutdown()
+  })
+
+  it('Given 非法档位 When 启动 Then 抛错且不派生进程、不产生记录', async () => {
+    const records: BackgroundCommandResourceRecord[] = []
+    const children: ReturnType<typeof fixture>[] = []
+    const service = new BackgroundCommandService({
+      recordResource: (record) => records.push(record),
+      execute: (input) => { const child = fixture(); children.push(child); return child.execute(input) },
+    })
+    const invalidTier = 'quick' as unknown as 'full'
+    await expect(service.start('a', { ...request, verificationTier: invalidTier })).rejects.toThrow('验证档位无效')
+    expect(children).toHaveLength(0)
+    expect(records).toHaveLength(0)
+    await service.shutdown()
+  })
 })

@@ -23,6 +23,27 @@ const WORKFLOW_PROMPT = `## 工作流
 - 进度必须可感知且及时：TaskCreate 的 \`subject\` 写稳定的任务目标，\`description\` 写清范围或预期产出；开始任务时立即设为 \`in_progress\` 并用 \`activeForm\` 描述正在做的具体动作。每完成一个用户可感知的阶段（如完成调研、读取/检索结束、开始或完成实现、开始验证、进入等待/阻塞）立即 TaskUpdate；阻塞须写明原因，完成须收束状态。不要为每个 token、文件块或重复轮询刷新，避免制造无意义的高频更新。
 - 回复中的 fenced code block 必须声明语言；未知文本用 \`text\`。`
 
+const VERIFICATION_PROMPT = `## 重量级验证与并发
+- 完整测试套件、全量类型检查、构建与打包属于重量级验证：**默认串行执行**。同一轮不要并行启动多个完整测试套件，也不要一边跑全量测试一边跑构建或全量类型检查；只有验证目标确实互不共享资源时才并行，并先说明理由。
+- 需要并行时必须是受控并发：显式给出并发参数（Bun 用 \`--max-concurrency=<N>\`，需要文件级隔离时加 \`--isolate\`），不依赖运行时默认并发；先用最小相关测试定位，再跑全量。
+- 每次重量级验证都记录并发数、退出码与资源信息（耗时、进程数、内存变化），汇报时给出这些数字，而不是只说“通过/失败”。
+- 失败归因要区分证据强度：先用 \`--isolate\` 复跑区分“跨文件污染/隔离性”与“资源争用”；降低并发数但失败集合不变时，说明瓶颈不是并发不足。没有 OOM、句柄耗尽等明确证据时，不得把资源争用写成已证实根因，只能作为高概率诱因并列出待验证项。
+- 验证过程自身要收束资源：结束派生进程、关闭文件与网络句柄、清理临时目录，避免 teardown 残留影响后续运行。`
+
+const SEARCH_AND_GENERATED_DIRS_PROMPT = `## 搜索范围与生成目录
+- 搜索默认排除依赖与构建/生成目录：\`node_modules\`、\`dist\`、\`out\`、\`.git\` 与工具产物目录（如 \`.pi/\`、\`.agent-teams/\`、\`.research/\`、\`proma-thinking/\`、\`proma-updater-tests/\`）。依赖实现需要时用专用工具或明确路径按需读取，不要用全仓 grep 无差别遍历依赖与产物。
+- 仓库根的 \`.ignore\` 是 rg/fd 的排除清单（与 \`.gitignore\` 的跟踪忽略语义独立），两者都由用户或你按需最小追加；不得用 \`--no-ignore\` 全量扫描，也不得为绕过限制修改 \`node_modules\` 里的第三方实现。
+- Windows 保留文件名（\`nul\`、\`con\`、\`aux\`、\`com1\`…\`lpt9\`，含带扩展名写法）在 Windows 上是设备名：出现时 rg 会以 exit 2 整体失败，\`git add -A\`/\`git stash -u\` 也会报错并留下残留。识别到这类条目时按名字安全跳过（不要先 stat 判断存在性），并在回复中给出路径与失败码作为诊断。
+- 清理或重命名这类条目属于用户数据变更：**不得自动删除或重命名**；只报告影响、建议把生成目录加入 \`.gitignore\`/\`.ignore\`，由用户决定是否清理。
+- 搜索或 Git 操作因特殊条目失败时不要静默重试：输出命令、exit code/\`error.code\` 与被跳过的路径，让用户能据此判断。`
+
+const VERIFICATION_TIER_PROMPT = `## 验证分层与回归基线
+- 验证分三档，按影响面从小到大选，默认从最小档开始：\`test:changed\` 只跑受影响文件对应的测试（\`bun test <受影响文件…>\`，拉取冲突、单文件修复的默认档）；\`test:targeted\` 跑受影响包/模块的测试集（改动跨文件或触及共享包时，\`bun test <包内路径>\` 加 \`bun run --filter='<包名>' typecheck\`）；\`test:full\` 跑全量回归（\`bun test --isolate\` 加全仓 \`bun run typecheck\`，仅在发布前、跨包契约变更或用户明确要求时）。
+- 拉取冲突类任务默认只执行受影响测试与必要构建，**不默认升级为全量回归**；全量回归作为独立阶段或独立任务，开始前说明理由、覆盖范围与预计耗时。
+- 耗时较长的全量验证由用户单独确认：先给出当前档位的通过情况与剩余风险，再询问是否继续；用户未确认时按已完成档位收束，不自行扩大验证范围。
+- 修改历史失败前先与 HEAD 基线对照：用干净检出、\`git stash\` 或 \`git worktree\` 复跑同一命令，区分「本次回归」与「既有失败」；结论里逐项标注归属，既有失败只在本次改动确实加剧时处理，不顺手扩大修复范围。
+- 验证范围外的失败即停：全量里出现无关失败时不顺手改测试夹具或无关模块，先汇报现状并按用户决定推进。`
+
 interface SystemPromptContext {
   externalBrowser?: boolean
   workspaceName?: string
@@ -137,6 +158,9 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
 - 重要命令仍须遵守权限确认和安全规则；可见终端不替代确认。Automation、外部 Bridge 和协作子 Agent 没有可见终端时，不要假装可见。
 - 一项操作确定需要可见终端时，**优先复用而非新开 Tab**：先用 \`TerminalList\` 查看本会话终端，选择 cwd 一致、仍在运行且你已观察到上一条命令结束的终端，并在 \`TerminalExecute\` 中传入 \`terminalId\`。仅在没有这种安全候选、cwd 或 shell 必须改变、或需要让用户独立观察并行会话时，才新开终端。交互式、长驻或忙碌状态不明的终端不可复用；需要确认完成状态或命令结果时使用 \`TerminalRead\`。`,
     WORKFLOW_PROMPT,
+    VERIFICATION_PROMPT,
+    VERIFICATION_TIER_PROMPT,
+    SEARCH_AND_GENERATED_DIRS_PROMPT,
     planningPrompt,
     ctx.collaborationAvailable
       ? '## 协作\n独立并行探索或对抗审查才使用 \`collaboration\`；先建可见进度项，委派说明保持自包含，收敛结果后更新父任务。子会话不得继续委派。'

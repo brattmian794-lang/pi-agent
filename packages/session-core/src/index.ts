@@ -23,9 +23,25 @@ export {
   extractMeta,
   isUserInputMessage,
   stripScheduledRunMarker,
+  // 会话耗时分口径统计（自然时长 / Agent 活跃 / 用户等待 / 工具 / 未回传）
+  computeSessionTiming,
+  toSessionTimingReport,
+  isInheritedMessage,
+  // 时间戳保真与工具 ID 配对（issue #44）
+  getMessageCreatedAt,
+  pairToolCalls,
   type MessageGroup,
   type AssistantTurn,
   type MessageMeta,
+  type ComputeSessionTimingOptions,
+  type SessionTiming,
+  type SessionTimingReport,
+  type TimingValue,
+  type ToolTiming,
+  type UnreturnedToolUse,
+  type PairedToolCall,
+  type ToolCallPairing,
+  type ToolDurationSource,
 } from './group'
 
 // <think> 标签归一
@@ -35,13 +51,21 @@ export {
   splitThinkTagsInTextBlock,
 } from './thinking-tags'
 
-// 转录（稳定下标 + assistant 多快照去重 + 工具摘要折叠）
+// 转录（稳定下标 + assistant 多快照去重 + 工具摘要折叠 + 工具 ID 配对耗时）
 export {
   toTranscript,
   summarizeToolInput,
   collapseToolSummaries,
+  collectCompactionBoundaries,
+  summarizeTranscriptSource,
   type TranscriptTurn,
   type TurnRole,
+  type TranscriptToolCall,
+  type TranscriptSource,
+  type TimestampQuality,
+  type CompactionBoundary,
+  type CompactionBoundaryEntry,
+  type CompactionStatus,
 } from './transcript'
 
 // 渐进式读取原语

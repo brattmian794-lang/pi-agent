@@ -39,7 +39,7 @@ import {
 import type { PromaPermissionMode, AskUserRequest, ExitPlanModeRequest, SDKSystemMessage } from '@proma/shared'
 import type { PiAgentQueryOptions } from './adapters/pi-agent-adapter'
 import { getMainRepoRoot } from './git-diff-service'
-import { getPiAssistantErrorDetails, hasPiAssistantTextContent, stripPiAssistantError } from './adapters/pi-message-adapter'
+import { getPiAssistantErrorDetails, hasPiAssistantTextContent, stampPersistedTimestamps, stripPiAssistantError } from './adapters/pi-message-adapter'
 import { friendlyErrorMessage, isPromptTooLongError, isThinkingSignatureError, mapAgentErrorToTypedError } from './agent-error-utils'
 import { getActiveRunRejectionMessage, shouldPersistInitialUserMessage } from './agent-send-message-policy'
 import { isSessionNotFoundError } from './error-patterns'
@@ -240,6 +240,19 @@ export class AgentOrchestrator {
   constructor(adapter: AgentProviderAdapter, eventBus: AgentEventBus) {
     this.adapter = adapter
     this.eventBus = eventBus
+    // #42：AskUserQuestion 的每种终态都必须广播 ask_user_resolved，
+    // 否则超时/中断后提问横幅会一直残留（此前只有 answered 由 IPC handler 广播）。
+    askUserService.setTerminalObserver((state) => {
+      this.eventBus.emit(state.sessionId, {
+        kind: 'proma_event',
+        event: { type: 'ask_user_resolved', requestId: state.requestId },
+      })
+      if (state.outcome === 'timeout' || state.outcome === 'interrupted') {
+        console.log(
+          `[Agent 编排] AskUserQuestion ${state.outcome}: session=${state.sessionId} waited=${state.waitedMs}ms，问题与选项已保留`,
+        )
+      }
+    })
   }
 
   /**
@@ -526,19 +539,9 @@ export class AgentOrchestrator {
 
     if (toPersist.length === 0) return
 
-    // 为没有 _createdAt 的消息补上时间戳（assistant 消息来自 SDK 原始输出，不含时间）
-    const now = Date.now()
-    const withTimestamps = toPersist.map((m) => {
-      const msg = m as Record<string, unknown>
-      if (typeof msg._createdAt === 'number') return m
-      // 为 result 消息附加 _durationMs
-      if (m.type === 'result' && durationMs != null) {
-        return { ...m, _createdAt: now, _durationMs: durationMs } as unknown as SDKMessage
-      }
-      return { ...m, _createdAt: now } as unknown as SDKMessage
-    })
-
-    appendSDKMessages(sessionId, withTimestamps)
+    // 补齐缺失的落盘时间戳：Pi 原始事件时间已由 convertPiMessage 透传到 _createdAt，
+    // 这里只处理确实没有原始时间的消息（result / 合成消息），已有的时间一律不改写（#44）。
+    appendSDKMessages(sessionId, stampPersistedTimestamps(toPersist, { durationMs }))
   }
 
   private persistUserMessage(
@@ -1900,9 +1903,11 @@ export class AgentOrchestrator {
                   const partialOutput = stripPiAssistantError(assistantMsg)
                   if (modelId) partialOutput._channelModelId = modelId
                   partialOutput._channelProvider = channel.provider
-                  const partialRecord = partialOutput as SDKAssistantMessage & { _createdAt?: number }
+                  const partialRecord = partialOutput as SDKAssistantMessage & { _createdAt?: number; _createdAtSource?: string }
                   if (typeof partialRecord._createdAt !== 'number') {
-                    partialRecord._createdAt = streamStartedAt
+                    // 原始事件时间未知时只能用落盘时刻，绝不再用整轮起点 streamStartedAt 冒充（#44）。
+                    partialRecord._createdAt = Date.now()
+                    partialRecord._createdAtSource = 'persist-time'
                   }
                   accumulatedMessages.push(partialOutput)
                   // Reuse the Pi UUID to replace the latest partial frame with normal markdown output.
@@ -1971,7 +1976,9 @@ export class AgentOrchestrator {
                   if (msg.type === 'assistant') {
                     const assistantRecord = msg as Record<string, unknown>
                     if (typeof assistantRecord._createdAt !== 'number') {
-                      assistantRecord._createdAt = streamStartedAt
+                      // 同上：没有原始事件时间就记落盘时刻，不用整轮起点冒充（#44）。
+                      assistantRecord._createdAt = Date.now()
+                      assistantRecord._createdAtSource = 'persist-time'
                     }
                     if (modelId) {
                       assistantRecord._channelModelId = modelId
@@ -2285,6 +2292,9 @@ export class AgentOrchestrator {
       this.stoppedBeforeRunSessions.add(sessionId)
     }
     this.queuedMessageUuids.delete(sessionId)
+    // #42：停止运行前先让 AskUserQuestion 以「运行时中断」终态收尾，
+    // 保留问题与选项并广播 resolved，避免横幅残留，也与超时/取消互相区分。
+    askUserService.interruptSessionPending(sessionId)
     const abort = this.adapter.abort(sessionId)
     console.log(`[Agent 编排] 已中止会话: ${sessionId}`)
     return abort

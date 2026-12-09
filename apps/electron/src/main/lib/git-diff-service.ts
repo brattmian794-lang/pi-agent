@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path'
-import type { ChangedFileEntry, UnstagedChangesResult, UntrackedFileEntry } from '@proma/shared'
+import type { ChangedFileEntry, GitScanProgress, UnstagedChangesResult, UntrackedFileEntry } from '@proma/shared'
 import { normalizePathForCompare } from '@proma/shared'
 import type { ChangeSource, ChangedFileStatus } from '@proma/shared'
 
@@ -161,6 +161,84 @@ class AsyncSemaphore {
 
 const gitCommandSemaphore = new AsyncSemaphore(MAX_CONCURRENT_GIT_COMMANDS)
 const untrackedFileReadSemaphore = new AsyncSemaphore(MAX_CONCURRENT_UNTRACKED_FILE_READS)
+
+/**
+ * 仓库扫描的进度快照。
+ *
+ * 大工作区（数千个未追踪文件）下单次扫描可能持续数秒，没有进度时 UI 与日志都只能
+ * 干等。这里给出文件规模与阶段进度，供诊断日志记录或在需要时转成用户可见提示。
+ */
+export interface GitDiffScanProgress {
+  /** `scan`：diff 结果已解析；`untracked`：正在统计未追踪文件的新增行数。 */
+  phase: 'scan' | 'untracked'
+  gitRoot: string
+  /** 相对 HEAD 的已追踪变更文件数。 */
+  changedFiles: number
+  /** 通过显示规则过滤后的未追踪文件总数。 */
+  untrackedFiles: number
+  /** 已统计完成的未追踪文件数（`phase='untracked'` 时有效）。 */
+  processedUntrackedFiles?: number
+  /** 本次扫描耗时（毫秒，`phase='scan'` 时有效）。 */
+  durationMs?: number
+}
+
+export type GitDiffScanReporter = (progress: GitDiffScanProgress) => void
+
+/**
+ * 把内部进度快照转成渲染层可见形态（issue #45）。
+ *
+ * 关键点：**剥掉 gitRoot**。界面只展示阶段与文件规模，绝对路径既无意义又会泄露本机
+ * 目录结构；需要的调用方（日志）仍用带 gitRoot 的内部结构。
+ */
+export function toGitScanProgress(progress: GitDiffScanProgress): GitScanProgress {
+  return {
+    phase: progress.phase,
+    changedFiles: progress.changedFiles,
+    untrackedFiles: progress.untrackedFiles,
+    ...(progress.processedUntrackedFiles === undefined
+      ? {}
+      : { processedUntrackedFiles: progress.processedUntrackedFiles }),
+    ...(progress.durationMs === undefined ? {} : { durationMs: progress.durationMs }),
+  }
+}
+
+/** 未追踪文件进度上报间隔：文件很多时按批次上报，避免日志刷屏。 */
+const UNTRACKED_PROGRESS_STEP = 50
+
+/** 未追踪文件过多时的提示阈值：此时扫描慢通常意味着生成目录没有被忽略。 */
+const LARGE_UNTRACKED_WARNING_THRESHOLD = 2000
+
+/** 慢扫描阈值：超过该耗时即使规模不大也值得留一条记录。 */
+const SLOW_SCAN_WARNING_MS = 1000
+/** 变更文件很多时的记录阈值（影响一次扫描的 git 输出解析量）。 */
+const LARGE_CHANGED_FILES_THRESHOLD = 200
+
+/**
+ * 缺省进度出口：写入主进程日志（由 DiagnosticLog 采集），可在诊断导出里检索 `[git diff]`。
+ *
+ * 只在「大工作区」或「慢扫描」时落日志，避免小仓库每次刷新都刷屏；规模信息只是观察值，
+ * 「未追踪文件过多可能拖慢扫描」作为高概率诱因提示，不断言具体根因。
+ */
+function reportGitDiffProgressToLog(progress: GitDiffScanProgress): void {
+  const isLargeWorkspace = progress.untrackedFiles >= UNTRACKED_PROGRESS_STEP
+    || progress.changedFiles >= LARGE_CHANGED_FILES_THRESHOLD
+  const isSlowScan = (progress.durationMs ?? 0) >= SLOW_SCAN_WARNING_MS
+  if (!isLargeWorkspace && !isSlowScan) return
+
+  const processed = progress.phase === 'untracked'
+    ? ` | 已统计 ${progress.processedUntrackedFiles ?? 0}/${progress.untrackedFiles}`
+    : ''
+  const duration = progress.durationMs === undefined ? '' : ` | 耗时 ${progress.durationMs}ms`
+  console.info(
+    `[git diff] ${progress.gitRoot} | 变更 ${progress.changedFiles} | 未追踪 ${progress.untrackedFiles}${processed}${duration}`,
+  )
+  if (progress.phase === 'scan' && progress.untrackedFiles >= LARGE_UNTRACKED_WARNING_THRESHOLD) {
+    console.warn(
+      `[git diff] 未追踪文件过多：${progress.untrackedFiles} 个（${progress.gitRoot}），扫描会明显变慢；`
+      + '若其中包含构建产物或工具生成目录，请把它们加入 .gitignore（不要自动清理用户文件）。',
+    )
+  }
+}
 
 function runGitProcess(args: string[], cwd: string, options?: { quiet?: boolean }): Promise<string | null> {
   return new Promise((resolve) => {
@@ -397,7 +475,12 @@ async function countUntrackedFileAdditions(realGitRoot: string, filePath: string
 }
 
 /** 受限 worker 队列：避免为全部未追踪文件同时创建 Promise。 */
-async function buildUntrackedFileEntries(gitRoot: string, filePaths: string[]): Promise<UntrackedFileEntry[]> {
+async function buildUntrackedFileEntries(
+  gitRoot: string,
+  filePaths: string[],
+  report?: GitDiffScanReporter,
+  changedFiles = 0,
+): Promise<UntrackedFileEntry[]> {
   const entries: UntrackedFileEntry[] = filePaths.map((filePath) => ({
     filePath,
     additions: 0,
@@ -413,15 +496,34 @@ async function buildUntrackedFileEntries(gitRoot: string, filePaths: string[]): 
     return entries
   }
 
+  let processed = 0
   let nextIndex = 0
   const worker = async (): Promise<void> => {
     while (nextIndex < entries.length) {
       const index = nextIndex
       nextIndex += 1
       entries[index]!.additions = await countUntrackedFileAdditions(realGitRoot, entries[index]!.filePath)
+      processed += 1
+      if (processed % UNTRACKED_PROGRESS_STEP === 0) {
+        report?.({
+          phase: 'untracked',
+          gitRoot,
+          changedFiles,
+          untrackedFiles: entries.length,
+          processedUntrackedFiles: processed,
+        })
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_UNTRACKED_FILE_READS, entries.length) }, worker))
+  // 收尾上报一次完整进度：不足一个批次时也能看到扫描真的走完了。
+  report?.({
+    phase: 'untracked',
+    gitRoot,
+    changedFiles,
+    untrackedFiles: entries.length,
+    processedUntrackedFiles: entries.length,
+  })
   return entries
 }
 
@@ -528,7 +630,8 @@ export function invalidateGitDiffCache(changedPath?: string): void {
   }
 }
 
-async function scanGitRoot(gitRoot: string): Promise<CachedRepoScan | null> {
+async function scanGitRoot(gitRoot: string, report?: GitDiffScanReporter): Promise<CachedRepoScan | null> {
+  const startedAt = Date.now()
   // 三条查询没有数据依赖；在全局 semaphore 约束下并行可缩短单仓库延迟。
   const [nameStatus, numStat, untrackedOutput] = await Promise.all([
     runGitCommand(['diff', 'HEAD', '--name-status'], gitRoot),
@@ -563,15 +666,24 @@ async function scanGitRoot(gitRoot: string): Promise<CachedRepoScan | null> {
     }
   }
 
-  const untrackedFiles = await buildUntrackedFileEntries(
+  const untrackedPaths = untrackedOutput
+    ? untrackedOutput.split('\n').filter(Boolean).filter(shouldDisplayChangedFile)
+    : []
+  // 未追踪文件统计是扫描里最慢的一段（逐个文件读取）；先上报规模，再上报计数进度。
+  report?.({
+    phase: 'scan',
     gitRoot,
-    untrackedOutput ? untrackedOutput.split('\n').filter(Boolean).filter(shouldDisplayChangedFile) : [],
-  )
+    changedFiles: files.length,
+    untrackedFiles: untrackedPaths.length,
+    durationMs: Date.now() - startedAt,
+  })
+
+  const untrackedFiles = await buildUntrackedFileEntries(gitRoot, untrackedPaths, report, files.length)
 
   return { files, untrackedFiles }
 }
 
-async function getCachedRepoScan(gitRoot: string): Promise<CachedRepoScan> {
+async function getCachedRepoScan(gitRoot: string, report?: GitDiffScanReporter): Promise<CachedRepoScan> {
   const root = normalizeGitRoot(gitRoot)
   const revision = getRepoRevision(root)
   const fingerprint = getGitStateFingerprint(root)
@@ -582,7 +694,8 @@ async function getCachedRepoScan(gitRoot: string): Promise<CachedRepoScan> {
   const inFlight = inFlightRepoScans.get(root)
   if (inFlight?.revision === revision && inFlight.fingerprint === fingerprint) return inFlight.promise
 
-  const promise = scanGitRoot(root).then((value) => {
+  // 只有真正发起扫描的调用方带 reporter；命中缓存或并入在飞扫描时不会重复上报。
+  const promise = scanGitRoot(root, report).then((value) => {
     if (value === null) return { files: [], untrackedFiles: [] }
     const completedFingerprint = getGitStateFingerprint(root)
     const completedHeadFingerprint = getGitHeadFingerprint(root)
@@ -608,12 +721,15 @@ async function getCachedRepoScan(gitRoot: string): Promise<CachedRepoScan> {
  * 获取当前工作树相对 HEAD 的文件变更列表（支持多 Git 仓库）。
  *
  * 包含 staged + unstaged 改动；函数名保留为 getUnstagedChanges 以兼容现有 IPC。
+ *
+ * @param onProgress - 可选扫描进度出口；缺省写入主进程日志（DiagnosticLog 可检索）。
  */
 export async function getUnstagedChanges(
   dirPath: string,
   sessionPath?: string,
   workspaceFilesPath?: string,
   extraPaths?: string[],
+  onProgress?: GitDiffScanReporter,
 ): Promise<UnstagedChangesResult> {
   const rawCandidates = [dirPath, sessionPath, workspaceFilesPath, ...(extraPaths || [])].filter(
     (p): p is string => typeof p === 'string' && p.length > 0,
@@ -636,7 +752,8 @@ export async function getUnstagedChanges(
       : normalized === candidate.matchPath || normalized.startsWith(`${candidate.matchPath}/`))
   }
 
-  const scans = await Promise.all(gitRoots.map(getCachedRepoScan))
+  const report = onProgress ?? reportGitDiffProgressToLog
+  const scans = await Promise.all(gitRoots.map((root) => getCachedRepoScan(root, report)))
   const files: ChangedFileEntry[] = []
   const untrackedFiles: UntrackedFileEntry[] = []
   for (const scan of scans) {

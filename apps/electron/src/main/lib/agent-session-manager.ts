@@ -552,6 +552,43 @@ function shrinkLongStrings(node: unknown, keepChars: number, note: string): void
   }
 }
 
+/** 极端截断占位时保留的工具配对键上限（stub 体积必须远小于存储上限）。 */
+const MAX_STUB_TOOL_REFS = 50
+
+/** 从原始消息 content 中抽取 tool_use 配对键（id + name）。 */
+function collectStubToolUseRefs(candidate: JsonObject): { id: string; name: string }[] {
+  const message = candidate.message
+  const content = isJsonObject(message) ? message.content : undefined
+  if (!Array.isArray(content)) return []
+  const out: { id: string; name: string }[] = []
+  for (const block of content) {
+    if (!isJsonObject(block) || block.type !== 'tool_use') continue
+    const id = block.id
+    if (typeof id !== 'string' || !id || id.length > 200) continue
+    if (out.some((item) => item.id === id)) continue
+    out.push({ id, name: typeof block.name === 'string' && block.name.length <= 100 ? block.name : 'tool' })
+    if (out.length >= MAX_STUB_TOOL_REFS) break
+  }
+  return out
+}
+
+/** 从原始消息 content 中抽取 tool_result 配对键。 */
+function collectStubToolResultIds(candidate: JsonObject): string[] {
+  const message = candidate.message
+  const content = isJsonObject(message) ? message.content : undefined
+  if (!Array.isArray(content)) return []
+  const out: string[] = []
+  for (const block of content) {
+    if (!isJsonObject(block) || block.type !== 'tool_result') continue
+    const id = block.tool_use_id
+    if (typeof id !== 'string' || !id || id.length > 200) continue
+    if (out.includes(id)) continue
+    out.push(id)
+    if (out.length >= MAX_STUB_TOOL_REFS) break
+  }
+  return out
+}
+
 /** 极端情况下只保留可识别消息的最小元数据，确保写入行一定不超上限。 */
 function buildMinimalMessageStub(msg: SDKMessage, originalLength: number, note: string): SDKMessage {
   const candidate: JsonObject = isJsonObject(msg) ? msg : {}
@@ -564,6 +601,22 @@ function buildMinimalMessageStub(msg: SDKMessage, originalLength: number, note: 
     const value = candidate[key]
     if (typeof value === 'string' && value.length <= 200) stub[key] = value
   }
+  // 时间与来源标记是耗时统计的唯一依据，极端截断下也必须保留，否则
+  // 清洗/导出会把这些消息算成「时间未知」，产生虚假的会话耗时。
+  for (const key of ['_createdAt', '_durationMs']) {
+    const value = candidate[key]
+    if (typeof value === 'number' && Number.isFinite(value)) stub[key] = value
+  }
+  for (const key of ['_inheritedFromSessionId', '_inheritedFromMessageUuid']) {
+    const value = candidate[key]
+    if (typeof value === 'string' && value.length <= 200) stub[key] = value
+  }
+  // 工具配对键同样必须保留：content 被换成占位 stub 后，导出仍要能按
+  // tool_use.id ↔ tool_result.tool_use_id 配对，而不是退化成「未回传」或按相邻消息推断耗时。
+  const toolUses = collectStubToolUseRefs(candidate)
+  if (toolUses.length > 0) stub._toolUses = toolUses
+  const toolResultIds = collectStubToolResultIds(candidate)
+  if (toolResultIds.length > 0) stub._toolResultIds = toolResultIds
   return stub as unknown as SDKMessage
 }
 
@@ -1069,7 +1122,14 @@ async function copyForkStoredSDKMessages({
 
   try {
     for await (const msg of readStoredSDKMessages(sourcePath)) {
-      await writeJsonlLine(out, serializeSDKMessageForStorage(msg, sourceDir, destDir))
+      // 继承标记包在序列化外层：不改动 rewriteSourceToDest 与超大截断的行为，
+      // 只让子会话能在聚合统计时识别并跳过这段继承区间，避免父/子重复计时。
+      const inherited = {
+        ...(msg as unknown as JsonObject),
+        _inheritedFromSessionId: sourceSessionId,
+        ...(getStoredMessageUuid(msg) ? { _inheritedFromMessageUuid: getStoredMessageUuid(msg) } : {}),
+      } as unknown as SDKMessage
+      await writeJsonlLine(out, serializeSDKMessageForStorage(inherited, sourceDir, destDir))
       copiedCount += 1
 
       if (upToMessageUuid && getStoredMessageUuid(msg) === upToMessageUuid) {

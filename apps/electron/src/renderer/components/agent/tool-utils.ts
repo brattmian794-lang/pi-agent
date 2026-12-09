@@ -148,7 +148,7 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   generate_image: '生成图片',
   TaskOutput: '获取任务输出',
   TaskStop: '停止任务',
-  AskUserQuestion: '等待用户输入',
+  AskUserQuestion: '等待用户回答',
   REPL: '执行 REPL',
   Workflow: '运行工作流',
   ScheduleWakeup: '安排唤醒',

@@ -58,6 +58,10 @@ import {
   agentSidePanelSplitMapAtom,
   getDelegationSidePanelTab,
   askUserDraftsAtom,
+  askUserWaitingEntriesAtom,
+  retainedAskUserRequestsAtom,
+  mergeAskUserWaitingEntries,
+  mergeRetainedAskUserRequests,
 } from '@/atoms/agent-atoms'
 import {
   notificationsEnabledAtom,
@@ -991,14 +995,69 @@ export function useGlobalAgentListeners(): void {
       return inserted
     }
 
-    // renderer 重载后，主进程仍保留未决审批；恢复横幅时同步重建只读计划预览。
+    // AskUser 同样可能「实时事件 ↔ 快照」乱序：保留有限的已解决 ID，避免迟到快照复活横幅。
+    const resolvedAskUserRequestIds = new Set<string>()
+    const markAskUserRequestResolved = (requestId: string): void => {
+      resolvedAskUserRequestIds.add(requestId)
+      if (resolvedAskUserRequestIds.size > 256) {
+        const oldest = resolvedAskUserRequestIds.values().next().value
+        if (oldest) resolvedAskUserRequestIds.delete(oldest)
+      }
+    }
+
+    /**
+     * 入队 AskUser 请求并建立等待计时。
+     *
+     * 已解决或已存在同一 requestId 时返回 false —— 快照与实时事件双写不会重复插入，
+     * 也不会重置已等待时长（计时只在首次入队时按主进程快照建起点）。
+     */
+    const queueAskUserRequest = (
+      request: import('@proma/shared').AskUserRequest,
+      waiting?: import('@proma/shared').AskUserWaitingState,
+    ): boolean => {
+      if (resolvedAskUserRequestIds.has(request.requestId)) return false
+      let inserted = false
+      store.set(allPendingAskUserRequestsAtom, (prev) => {
+        const current = prev.get(request.sessionId) ?? []
+        if (current.some((item) => item.requestId === request.requestId)) return prev
+        inserted = true
+        const map = new Map(prev)
+        map.set(request.sessionId, [...current, request])
+        return map
+      })
+      store.set(askUserWaitingEntriesAtom, (prev) => mergeAskUserWaitingEntries(
+        prev,
+        [request],
+        waiting ? [waiting] : undefined,
+        resolvedAskUserRequestIds,
+        Date.now(),
+      ))
+      return inserted
+    }
+
+    // renderer 重载后，主进程仍保留未决审批、等待中的提问与可续答的保留提问；
+    // 恢复横幅、等待计时（已等待/剩余）和「继续回答」入口，且不重复插入。
     void window.electronAPI.getPendingRequests()
-      .then(({ exitPlans }) => {
+      .then(({ exitPlans, askUsers, askUserWaitings, retainedAskUsers }) => {
         for (const request of exitPlans) {
           if (queueExitPlanRequest(request) && request.planDocument) {
             openPlanDocumentPreview(request.sessionId, request.planDocument)
           }
         }
+
+        const waitingById = new Map((askUserWaitings ?? []).map((waiting) => [waiting.requestId, waiting]))
+        for (const request of askUsers) {
+          queueAskUserRequest(request, waitingById.get(request.requestId))
+        }
+
+        store.set(retainedAskUserRequestsAtom, (prev) => {
+          const merged = mergeRetainedAskUserRequests(retainedAskUsers ?? [])
+          if (merged.size !== prev.size) return merged
+          const unchanged = [...merged].every(
+            ([sessionId, states]) => prev.get(sessionId) === states,
+          )
+          return unchanged ? prev : merged
+        })
       })
       .catch((error) => console.warn('[GlobalAgentListeners] 恢复待处理审批请求失败', error))
 
@@ -1623,22 +1682,37 @@ export function useGlobalAgentListeners(): void {
               'permissionRequest'
             )
           } else if (event.type === 'ask_user_request') {
-            // AskUser 请求入队（统一通道，不区分当前/后台会话）
-            store.set(allPendingAskUserRequestsAtom, (prev) => {
-              const map = new Map(prev)
-              const current = map.get(sessionId) ?? []
-              map.set(sessionId, [...current, event.request])
-              return map
-            })
-            // 桌面通知（带提示音 + 会话导航）
-            sendBlockingNotification(
-              sessionId,
-              'Agent 需要你的输入',
-              event.request.questions[0]?.question ?? 'Agent 有问题需要你回答',
-              'permissionRequest'
-            )
+            // AskUser 请求入队（统一通道，不区分当前/后台会话）；去重后仍建立等待计时。
+            if (queueAskUserRequest(event.request)) {
+              // 桌面通知（带提示音 + 会话导航）
+              sendBlockingNotification(
+                sessionId,
+                'Agent 需要你的输入',
+                event.request.questions[0]?.question ?? 'Agent 有问题需要你回答',
+                'permissionRequest'
+              )
+            }
           } else if (event.type === 'ask_user_resolved') {
             // AskUser 可能由协作父会话代答，收到 resolved 后清理所有会话中的残留请求和草稿
+            markAskUserRequestResolved(event.requestId)
+            store.set(askUserWaitingEntriesAtom, (prev) => {
+              if (!prev.has(event.requestId)) return prev
+              const map = new Map(prev)
+              map.delete(event.requestId)
+              return map
+            })
+            store.set(retainedAskUserRequestsAtom, (prev) => {
+              let changed = false
+              const map = new Map(prev)
+              prev.forEach((states, pendingSessionId) => {
+                const remaining = states.filter((state) => state.requestId !== event.requestId)
+                if (remaining.length === states.length) return
+                changed = true
+                if (remaining.length === 0) map.delete(pendingSessionId)
+                else map.set(pendingSessionId, remaining)
+              })
+              return changed ? map : prev
+            })
             store.set(allPendingAskUserRequestsAtom, (prev) => {
               let changed = false
               const map = new Map(prev)

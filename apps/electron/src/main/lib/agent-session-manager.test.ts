@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import * as os from 'node:os'
 import { join } from 'node:path'
 
@@ -38,24 +39,128 @@ mock.module('@earendil-works/pi-coding-agent', () => ({
   },
 }))
 
+// Bun 的 mock.module 是进程级全局注册：同一进程里先注册的 electron 桩会决定后续所有测试文件
+// 看到的导出形状，桩里少一个命名导出，别的文件就在加载时报
+// `SyntaxError: Export named 'X' not found in module ...electron/index.js`
+// （真实 electron 只导出一个可执行文件路径字符串，没有任何命名导出）。
+// 因此这里的桩必须覆盖主进程用到的**全部** electron 导出，并与
+// adapters/pi-browser-tool-timeout.test.ts 中的同名桩保持逐字一致，否则两种文件顺序会给出不同结果。
 mock.module('electron', () => ({
   app: {
     isPackaged: true,
-    getPath: () => join(process.env.HOME ?? tempHome, 'Library', 'Application Support'),
+    getPath: () => join(process.env.HOME ?? homedir(), 'Library', 'Application Support'),
+    getVersion: () => '0.0.0',
+    getAppPath: () => process.cwd(),
+    getName: () => 'proma',
+    whenReady: async () => undefined,
+    isReady: () => true,
+    on: () => undefined,
+    off: () => undefined,
+    once: () => undefined,
+    quit: () => undefined,
+    getLocale: () => 'zh-CN',
+    requestSingleInstanceLock: () => true,
   },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
+  BrowserWindow: class {
+    static getAllWindows() {
+      return []
+    }
+    static fromWebContents() {
+      return null
+    }
+    static fromId() {
+      return null
+    }
+  },
+  WebContentsView: class {
+    setBounds() {}
+    setBackgroundColor() {}
+  },
+  MessageChannelMain: class {
+    port1 = { on: () => undefined, start: () => undefined, postMessage: () => undefined, close: () => undefined }
+    port2 = { on: () => undefined, start: () => undefined, postMessage: () => undefined, close: () => undefined }
+  },
+  utilityProcess: { fork: () => ({ on: () => undefined, postMessage: () => undefined, kill: () => undefined }) },
+  Notification: class {
+    static isSupported() {
+      return false
+    }
+    show() {}
+    on() {}
+    close() {}
+  },
+  session: {
+    defaultSession: {},
+    fromPartition: () => ({ on: () => undefined, setPermissionRequestHandler: () => undefined }),
+    on: () => undefined,
+  },
+  net: {
+    fetch: async () => ({ ok: false, status: 0, text: async () => '' }),
+    request: () => ({ on: () => undefined, end: () => undefined }),
+  },
+  protocol: {
+    handle: () => undefined,
+    unhandle: () => undefined,
+    registerFileProtocol: () => undefined,
+    isProtocolHandled: () => false,
+  },
+  ipcMain: {
+    handle: () => undefined,
+    handleOnce: () => undefined,
+    on: () => undefined,
+    once: () => undefined,
+    removeHandler: () => undefined,
+    removeAllListeners: () => undefined,
+  },
+  shell: {
+    openExternal: async () => undefined,
+    openPath: async () => '',
+    showItemInFolder: () => undefined,
+    trashItem: async () => undefined,
+  },
+  clipboard: {
+    readText: () => '',
+    writeText: () => undefined,
+    readImage: () => ({}),
+    writeImage: () => undefined,
+    has: () => false,
+    clear: () => undefined,
+  },
   safeStorage: {
     isEncryptionAvailable: () => false,
     encryptString: (value: string) => Buffer.from(value),
     decryptString: (value: Buffer) => value.toString('utf-8'),
+  },
+  screen: {
+    getPrimaryDisplay: () => ({ id: 1, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 } }),
+    getAllDisplays: () => [],
+    getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+    on: () => undefined,
+  },
+  dialog: {
+    showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+    showSaveDialog: async () => ({ canceled: true }),
+    showMessageBox: async () => ({ response: 0 }),
+    showErrorBox: () => undefined,
+  },
+  nativeImage: { createFromPath: () => ({}), createFromBuffer: () => ({}), createEmpty: () => ({}) },
+  nativeTheme: { on: () => undefined, shouldUseDarkColors: false, themeSource: 'system' },
+  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined, getApplicationMenu: () => null },
+  powerMonitor: { on: () => undefined, getSystemIdleState: () => 'active', getSystemIdleTime: () => 0 },
+  powerSaveBlocker: { start: () => 1, stop: () => undefined, isStarted: () => false },
+  globalShortcut: {
+    register: () => true,
+    registerAll: () => undefined,
+    unregister: () => undefined,
+    unregisterAll: () => undefined,
+    isRegistered: () => false,
+  },
+  systemPreferences: { getMediaAccessStatus: () => 'granted', askForMediaAccess: async () => true },
+  Tray: class {
+    setToolTip() {}
+    setContextMenu() {}
+    on() {}
+    destroy() {}
   },
 }))
 
@@ -72,6 +177,16 @@ function writeAgentSessionJsonl(sessionId: string, rows: string[]): void {
   const dir = join(tempHome, '.proma', 'agent-sessions')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, `${sessionId}.jsonl`), jsonl(rows), 'utf-8')
+}
+
+/**
+ * 读取会话 JSONL 的原始行。
+ * 必须放在模块作用域：截断相关用例分散在多个 describe 中，函数声明在 describe 回调内
+ * 只对该回调可见，跨 describe 调用会抛 `ReferenceError: readJsonlLines is not defined`。
+ */
+function readJsonlLines(sessionId: string): string[] {
+  const filePath = join(tempHome, '.proma', 'agent-sessions', `${sessionId}.jsonl`)
+  return readFileSync(filePath, 'utf-8').split('\n').filter((line) => line.trim())
 }
 
 function writeAgentSessionsIndex(sessions: Array<{
@@ -164,11 +279,6 @@ describe('Agent 会话消息重写上限', () => {
   const maxLength = 256 * 1024
   const hugeText = '超'.repeat(300_000)
 
-  function readJsonlLines(sessionId: string): string[] {
-    const filePath = join(tempHome, '.proma', 'agent-sessions', `${sessionId}.jsonl`)
-    return readFileSync(filePath, 'utf-8').split('\n').filter((line) => line.trim())
-  }
-
   test('Given 会话存在历史超大消息 When 截断到该消息 Then 重写后每行不超过存储上限且保留标识', () => {
     writeAgentSessionJsonl('session-rewrite-huge', [
       JSON.stringify({ type: 'user', uuid: 'uuid-small', message: { content: [{ type: 'text', text: '你好' }] }, parent_tool_use_id: null }),
@@ -218,6 +328,85 @@ describe('Agent 会话消息重写上限', () => {
     expect(userMessage.skill_activations).toEqual([expect.objectContaining({ slug: 'demo' })])
   })
 })
+
+  test('Given 极端截断的助手消息 When 重写 Then 保留原始事件时间与工具配对键', () => {
+    // 6000 个短 tool_use 块叠加远超存储上限，且没有可截断的长字符串，只能走最小 stub 兜底。
+    const manyToolUses = Array.from({ length: 6_000 }, (_, index) => ({
+      type: 'tool_use',
+      id: `tool-${index}`,
+      name: 'Read',
+      input: { file_path: '/a' },
+    }))
+    writeAgentSessionJsonl('session-rewrite-stub', [
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'uuid-many-tools',
+        message: { id: 'm1', content: manyToolUses },
+        parent_tool_use_id: null,
+        _createdAt: 1_700_000_000_000,
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'uuid-after',
+        message: { content: [{ type: 'text', text: '后续消息' }] },
+        parent_tool_use_id: null,
+        _createdAt: 1_700_000_001_000,
+      }),
+    ])
+
+    const kept = manager.truncateSDKMessages('session-rewrite-stub', 'uuid-many-tools')
+    expect(kept).toHaveLength(1)
+
+    const lines = readJsonlLines('session-rewrite-stub')
+    expect(lines).toHaveLength(1)
+    const stub = JSON.parse(lines[0]!) as {
+      _truncated?: boolean
+      uuid?: string
+      _createdAt?: number
+      _toolUses?: Array<{ id: string; name: string }>
+    }
+    expect(stub._truncated).toBe(true)
+    expect(stub.uuid).toBe('uuid-many-tools')
+    // 原始事件时间必须保留，否则导出会把它算成「时间未知」，产生虚假耗时。
+    expect(stub._createdAt).toBe(1_700_000_000_000)
+    // 配对键保留（上限 50 条），导出仍能按 tool_use.id 配对。
+    expect(stub._toolUses).toHaveLength(50)
+    expect(stub._toolUses![0]).toEqual({ id: 'tool-0', name: 'Read' })
+  })
+
+  test('Given 极端截断的工具结果消息 When 重写 Then 保留 tool_result 配对键', () => {
+    const manyResults = Array.from({ length: 6_000 }, (_, index) => ({
+      type: 'tool_result',
+      tool_use_id: `tool-${index}`,
+      content: 'ok',
+    }))
+    writeAgentSessionJsonl('session-rewrite-stub-result', [
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'uuid-before',
+        message: { id: 'm1', content: [{ type: 'text', text: '准备跑工具' }] },
+        parent_tool_use_id: null,
+        _createdAt: 1_000,
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'uuid-results',
+        message: { content: manyResults },
+        parent_tool_use_id: null,
+        _createdAt: 2_000,
+      }),
+    ])
+
+    manager.truncateSDKMessages('session-rewrite-stub-result', 'uuid-results')
+
+    const lines = readJsonlLines('session-rewrite-stub-result')
+    expect(lines).toHaveLength(2)
+    const stub = JSON.parse(lines[1]!) as { _truncated?: boolean; _createdAt?: number; _toolResultIds?: string[] }
+    expect(stub._truncated).toBe(true)
+    expect(stub._createdAt).toBe(2_000)
+    expect(stub._toolResultIds).toHaveLength(50)
+    expect(stub._toolResultIds![0]).toBe('tool-0')
+  })
 
 describe('Agent 会话 runtime 元数据', () => {
   test('Given 已保存 OpenAI medium 默认值 When 新建会话 Then 始终创建并持久化 Pi 会话', () => {
@@ -592,6 +781,33 @@ describe('Pi entry binding recovery', () => {
     expect(forked.piEntryBindings).toEqual({ 'assistant-keep': 'entry-keep' })
     expect(manager.getAgentSessionMeta(forked.id)?.piEntryBindings).toEqual({ 'assistant-keep': 'entry-keep' })
     expect(forked.piSessionFile && existsSync(forked.piSessionFile)).toBe(true)
+  })
+
+  test('Given fork 复制源会话历史 When 复制 Then 逐条附加继承标记供聚合去重', async () => {
+    const piSessionFile = join(tempHome, '.pi-source-inherit.jsonl')
+    writeFileSync(piSessionFile, '', 'utf-8')
+    writeAgentSessionsIndex([{
+      id: 'pi-inherit-source', title: 'Pi inherit', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
+      agentRuntime: 'pi', sdkSessionId: 'pi-inherit-session', piSessionFile,
+      piEntryBindings: { 'assistant-keep': 'entry-keep' },
+    }])
+    writeAgentSessionJsonl('pi-inherit-source', [
+      JSON.stringify({ type: 'user', uuid: 'user-1', _createdAt: 1_000, message: { content: [{ type: 'text', text: '开始' }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-keep', _createdAt: 1_500, message: { content: [{ type: 'text', text: '保留' }] } }),
+      JSON.stringify({ type: 'result', subtype: 'success', uuid: 'result-1', _createdAt: 2_000, _durationMs: 9_000 }),
+    ])
+
+    const forked = await manager.forkAgentSession({ sessionId: 'pi-inherit-source', upToMessageUuid: 'assistant-keep' })
+    const copied = manager.getAgentSessionSDKMessages(forked.id) as unknown as Array<Record<string, unknown>>
+
+    expect(copied).toHaveLength(2)
+    // 继承标记必须逐条存在，且保留原始 uuid 与时间字段供溯源。
+    for (const message of copied) {
+      expect(message._inheritedFromSessionId).toBe('pi-inherit-source')
+      expect(message._inheritedFromMessageUuid).toBe(message.uuid)
+    }
+    expect(copied[0]).toMatchObject({ uuid: 'user-1', _createdAt: 1_000, _inheritedFromMessageUuid: 'user-1' })
+    expect(copied[1]).toMatchObject({ uuid: 'assistant-keep', _createdAt: 1_500 })
   })
 
   test('Given rewind excludes transcript and artifact entries When rewinding Then keeps only valid retained assistant bindings', async () => {

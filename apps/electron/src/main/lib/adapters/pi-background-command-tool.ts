@@ -6,6 +6,25 @@ export interface PiBackgroundCommandClient {
   start(input: AgentBackgroundCommandStartInput): Promise<AgentBackgroundCommand>
   list(): Promise<AgentBackgroundCommand[]>
   output(commandId: string): Promise<AgentBackgroundCommandDetails | null>
+  /** 可选：返回含日志路径与最后输出时间的运行期信息。 */
+  run?(commandId: string): Promise<AgentBackgroundCommandRun | null>
+}
+
+/** 后台命令的运行期观测：长任务必须让用户看到 PID、已运行时长、日志路径与最后输出时间。 */
+export interface AgentBackgroundCommandRun extends AgentBackgroundCommand {
+  logPath: string
+  lastOutputAt?: number
+}
+
+/** 把运行期信息渲染成单行中文文案，供工具结果直接展示。 */
+export function formatBackgroundRunSummary(run: AgentBackgroundCommandRun, now: number = Date.now()): string {
+  const elapsedSeconds = Math.max(0, Math.round(((run.endedAt ?? now) - run.startedAt) / 1000))
+  return [
+    `PID：${run.pid ?? '未知'}`,
+    `已运行时长：${elapsedSeconds} 秒`,
+    `日志路径：${run.logPath}`,
+    `最后输出时间：${run.lastOutputAt ? new Date(run.lastOutputAt).toISOString() : '尚无输出'}`,
+  ].join('｜')
 }
 
 /** 仅识别未引用的 Shell 后台运算符；不把字符串、注释、重定向和 && 当作后台执行。 */
@@ -44,9 +63,14 @@ export function createManagedPiShellTool(foreground: ToolDefinition, client: PiB
       if (signal?.aborted) throw new Error('后台命令启动已取消')
       if (!client) throw new Error('后台命令服务不可用')
       const command = await client.start({ command: params.command, cwd: context.cwd })
+      // 启动后立刻回读运行期信息：用户中止或新 turn 接管前，至少能看到 PID 与日志路径。
+      const run = (await client.run?.(command.id).catch(() => null)) ?? null
+      const message = run
+        ? `后台命令由应用管理。使用 BackgroundCommand 查看输出；停止需用户确认。\n[运行信息] ${formatBackgroundRunSummary(run)}`
+        : '后台命令由应用管理。使用 BackgroundCommand 查看输出；停止需用户确认。'
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ...command, message: '后台命令由应用管理。使用 BackgroundCommand 查看输出；停止需用户确认。' }) }],
-        details: { commandId: command.id, status: command.status },
+        content: [{ type: 'text', text: JSON.stringify({ ...command, ...(run ? { logPath: run.logPath, lastOutputAt: run.lastOutputAt } : {}), message }) }],
+        details: { commandId: command.id, status: command.status, ...(run ? { logPath: run.logPath, lastOutputAt: run.lastOutputAt } : {}) },
       }
     },
   }

@@ -14,7 +14,18 @@ import { register } from '../registry'
 import { resolveSession } from '../sessions'
 import { emitJson, emitText, errorLine, info, EXIT_OK, EXIT_ERROR, UsageError } from '../output'
 import { readSessionMessages } from '@proma/session-core/node'
-import { groupIntoTurns, toTranscript, selectTurns, renderTranscriptMarkdown, type MessageGroup } from '@proma/session-core'
+import {
+  groupIntoTurns,
+  toTranscript,
+  selectTurns,
+  renderTranscriptMarkdown,
+  computeSessionTiming,
+  toSessionTimingReport,
+  collectCompactionBoundaries,
+  summarizeTranscriptSource,
+  type MessageGroup,
+} from '@proma/session-core'
+import type { SDKMessage } from '@proma/shared'
 import { numFlag, strFlag, boolFlag, parseRange } from '../args'
 
 const DEFAULT_MAX_BYTES = 51200 // 50KB
@@ -32,8 +43,12 @@ register({
       return EXIT_ERROR
     }
 
-    const groups = groupIntoTurns(readSessionMessages(resolved.filePath))
+    const messages = readSessionMessages(resolved.filePath)
+    const groups = groupIntoTurns(messages)
     const allTurns = toTranscript(groups)
+    // 原始 SDK 来源与压缩边界：写进导出内容，便于把导出与原始 JSONL 逐条交叉核验。
+    const source = summarizeTranscriptSource(messages, { filePath: resolved.filePath })
+    const compactionBoundaries = collectCompactionBoundaries(allTurns)
 
     // 解析窗口
     const afterMessageId = strFlag(ctx.args.flags, 'after-message')
@@ -52,7 +67,7 @@ register({
       ? allTurns.slice(anchorTurnIndex + 1)
       : hasWindow ? selectTurns(allTurns, { range, head, tail, offset, limit }) : allTurns
     // 截取片段时省略顶部标题，便于直接拼接阅读
-    const md = renderTranscriptMarkdown(turns, { sessionId: resolved.id, header: !hasWindow })
+    const md = renderTranscriptMarkdown(turns, { sessionId: resolved.id, header: !hasWindow, source })
     const bytes = Buffer.byteLength(md, 'utf-8')
 
     const outPath = strFlag(ctx.args.flags, 'out')
@@ -62,9 +77,20 @@ register({
     // 显式落盘
     if (outPath) {
       writeFileTo(outPath, md)
-      const result = { written: outPath, bytes, turns: turns.length, totalTurns: allTurns.length }
+      const result = {
+        written: outPath,
+        bytes,
+        turns: turns.length,
+        totalTurns: allTurns.length,
+        source,
+        compactionBoundaries,
+        timing: buildTimingSummary(messages),
+      }
       if (ctx.json) emitJson(result)
-      else info(`已写入 ${outPath}（${turns.length} turns, ${(bytes / 1024).toFixed(1)} KB）`)
+      else {
+        info(`已写入 ${outPath}（${turns.length} turns, ${(bytes / 1024).toFixed(1)} KB）`)
+        info(`原始来源 ${resolved.filePath}（${source.messageCount} 条消息，其中带时间戳 ${source.timestampedMessageCount} 条）；压缩边界 ${compactionBoundaries.length} 处`)
+      }
       return EXIT_OK
     }
 
@@ -79,6 +105,9 @@ register({
         maxBytes,
         turns: allTurns.length,
         written: fallback,
+        source,
+        compactionBoundaries,
+        timing: buildTimingSummary(messages),
         hint: '输出过大已落盘。用 --turns A-B / --head N / --tail N 取片段，或 --stdout 强制全量，或 --out 指定路径。先跑 `proma session outline <id>` 看结构。',
       }
       if (ctx.json) {
@@ -106,4 +135,28 @@ function writeFileTo(path: string, content: string): void {
   const dir = dirname(path)
   if (dir && dir !== '.') mkdirSync(dir, { recursive: true })
   writeFileSync(path, content, 'utf-8')
+}
+
+/**
+ * 导出回执里的耗时摘要。
+ *
+ * 直接复用 session-core 的分口径统计（issue #43），不在这里另算一套口径：
+ * 主口径是 Agent 活跃执行时间，自然时长只作辅助，不可用口径原样透出原因。
+ */
+function buildTimingSummary(messages: SDKMessage[]): Record<string, unknown> {
+  const report = toSessionTimingReport(computeSessionTiming(messages))
+  const detail = report.detail
+  return {
+    primary: report.primary,
+    auxiliary: report.auxiliary,
+    userWait: detail.userWait,
+    model: detail.model,
+    tool: detail.tool,
+    externalWait: detail.externalWait,
+    turnCount: detail.turnCount,
+    unreturnedToolUses: detail.unreturnedToolUses.length,
+    inheritedMessageCount: detail.inheritedMessageCount,
+    ...(detail.interruptedTail ? { interruptedTail: detail.interruptedTail } : {}),
+    ...(detail.inheritedFromSessionId ? { inheritedFromSessionId: detail.inheritedFromSessionId } : {}),
+  }
 }

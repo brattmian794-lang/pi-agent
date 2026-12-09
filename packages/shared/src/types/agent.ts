@@ -1,5 +1,7 @@
 import { isGpt6AstraFamily, isGpt6LunaFamily, isGpt6SolFamily } from '../utils/model-family'
 import type { ProviderType } from './channel'
+// 仅类型导入：agent-runtime 从本模块取 AskUserQuestion，运行时不产生循环依赖。
+import type { AskUserOutcome, AskUserTerminalState, AskUserWaitingState } from './agent-runtime'
 
 /**
  * Agent 相关类型定义
@@ -439,6 +441,20 @@ export type ErrorCode =
   | 'workspace_not_found'
   | 'local_project_root_unavailable'
   | 'session_busy'
+  // 模型网关自身后端（PostgreSQL 链路）不可用：DNS / TCP / TLS / 查询失败（#39）
+  | 'gateway_backend_unavailable'
+  // 上游拒绝类错误（#1–#10）：必须与「服务繁忙」区分，逐类给出真实原因
+  | 'upstream_rejected_unknown'
+  | 'insufficient_balance'
+  | 'group_access_denied'
+  | 'group_disabled'
+  | 'model_no_channel'
+  | 'model_rejected_request'
+  | 'content_filtered'
+  | 'unpaired_tool_calls'
+  // 流在结束事件（terminal response）前中断（#40）：与「服务繁忙」区分，诊断随消息落盘
+  | 'stream_truncated'
+  | 'upstream_invalid_request'
   | 'unknown_error'
 
 /** 恢复操作 */
@@ -520,6 +536,19 @@ export interface RetryAttempt {
   reason: string
   /** 完整错误消息 */
   errorMessage: string
+  /**
+   * 上游 request ID（仅当上游显式返回时填写，未返回则留空，不做推断）（#39）
+   *
+   * 预留字段：由 retry 事件的生产者填充（Pi 路径的填充由 #39 后续实施补齐）。
+   * 尚未填充时保持 `undefined` —— 下游不得据此字段判定错误类别或做重试决策。
+   */
+  requestId?: string
+  /**
+   * 错误类别（如 gateway_backend_unavailable），便于 UI 按类别解释重试行为（#39）
+   *
+   * 预留字段：同上，生产者尚未填充时保持 `undefined`，不得据此推断错误类别。
+   */
+  errorCategory?: string
   /** stderr 输出（可选） */
   stderr?: string
   /** 堆栈跟踪（可选） */
@@ -1648,6 +1677,13 @@ export interface AskUserRequest {
   questions: AskUserQuestion[]
   /** 工具原始输入（用于构建 updatedInput） */
   toolInput: Record<string, unknown>
+  /**
+   * 本次等待的时长上限（毫秒）。
+   *
+   * 由主进程在提问登记时快照（配置/环境变量可覆盖）。renderer 用它展示
+   * 「已等待 / 剩余」；缺省时回退 shared 默认等待时长，不硬编码。
+   */
+  timeoutMs?: number
 }
 
 /** AskUser 响应（渲染进程 → 主进程） */
@@ -1656,6 +1692,50 @@ export interface AskUserResponse {
   requestId: string
   /** 用户答案（问题文本 → 答案文本，与 SDK 约定一致） */
   answers: Record<string, string>
+}
+
+/**
+ * AskUser 五种终态的中文标签。
+ *
+ * UI 横幅与主进程「继续回答」文案共用同一份措辞，保证正常回答、主动取消、
+ * 等待超时、运行时中断、会话结束在界面与诊断里始终可区分。
+ */
+export const ASK_USER_OUTCOME_LABELS: Record<AskUserOutcome, string> = {
+  answered: '已回答',
+  cancelled: '用户主动取消',
+  timeout: '等待超时',
+  interrupted: '运行时中断',
+  session_closed: '会话结束',
+}
+
+/**
+ * 从已保留的提问继续回答（渲染进程 → 主进程）
+ *
+ * 超时/中断后原工具调用已终结，无法再结算同一个 Promise，因此「继续回答」不是
+ * 复活旧运行，而是把原问题、选项、答案与上下文明确带入一次新运行。
+ */
+export interface AskUserResumeRetainedInput {
+  /** 被保留的提问 ID */
+  requestId: string
+  /** 用户重新填写的答案（问题文本 → 答案文本） */
+  answers: Record<string, string>
+  /** 渠道 ID；缺省回退会话元数据 */
+  channelId?: string
+  /** 模型 ID；缺省回退会话元数据 */
+  modelId?: string
+  /** 工作区 ID；缺省回退会话元数据 */
+  workspaceId?: string
+}
+
+/** 续答结果：成功时给出这次消息的投递去向，失败时给出可诊断的原因。 */
+export interface AskUserResumeRetainedResult {
+  ok: boolean
+  /** 与 AgentSubmitOrEnqueueResult.disposition 一致：注入当前运行 / 已启动下一轮 / 仍在排队 */
+  disposition?: 'injected' | 'started' | 'queued'
+  /** 失败原因：提问不存在、已回答过、缺少渠道 */
+  reason?: 'not_found' | 'already_answered' | 'missing_channel'
+  /** 面向用户的中文说明（失败时给出可操作提示） */
+  message?: string
 }
 
 // ===== ExitPlanMode 计划审批类型 =====
@@ -2104,6 +2184,8 @@ export const AGENT_IPC_CHANNELS = {
   // AskUserQuestion 交互式问答
   /** AskUser 响应（渲染进程 → 主进程） */
   ASK_USER_RESPOND: 'agent:ask-user:respond',
+  /** 从已保留（超时/中断/取消）的提问继续回答：把原问题与答案带入一次新运行 */
+  ASK_USER_RESUME_RETAINED: 'agent:ask-user:resume-retained',
 
   // ExitPlanMode 计划审批
   /** ExitPlanMode 响应（渲染进程 → 主进程） */
@@ -2128,6 +2210,10 @@ export const AGENT_IPC_CHANNELS = {
   // 待处理请求恢复（渲染进程重载后查询主进程状态）
   /** 获取所有待处理的交互请求快照 */
   GET_PENDING_REQUESTS: 'agent:get-pending-requests',
+
+  // 会话耗时统计（issue #43）
+  /** 读取指定会话的分口径耗时统计 */
+  GET_SESSION_TIMING: 'agent:get-session-timing',
 } as const
 
 /**
@@ -2138,6 +2224,121 @@ export interface PendingRequestsSnapshot {
   permissions: PermissionRequest[]
   /** 待处理的 AskUser 请求 */
   askUsers: AskUserRequest[]
+  /**
+   * 等待中的 AskUser 计时快照（与 askUsers 一一对应）。
+   *
+   * 渲染进程重载后无法自行推算已等待时长，只能由主进程给出权威值；
+   * 缺省时 renderer 回退为从收到快照的此刻开始计时。
+   */
+  askUserWaitings?: AskUserWaitingState[]
+  /**
+   * 已收尾但保留上下文、可由用户主动「继续回答」的提问（不含已回答）。
+   */
+  retainedAskUsers?: AskUserTerminalState[]
   /** 待处理的 ExitPlanMode 请求 */
   exitPlans: ExitPlanModeRequest[]
 }
+
+// ===== 会话耗时统计（issue #43） =====
+//
+// 数据源在 packages/session-core（纯计算）。shared 不能反向依赖 session-core，
+// 因此这里按结构镜像一份「渲染层视图」：字段与 SessionTiming / SessionTimingReport
+// 逐项兼容，主进程可直接把 session-core 的报告当作本类型返回，不需要转换逻辑。
+
+/**
+ * 单个耗时口径的渲染层视图。
+ *
+ * 不可用时 `ms` 为 undefined 且 `unavailableReason` 说明原因——**不允许用 0 或
+ * 自然时长冒充**，界面据此显示「不可用」而不是一个编造的数字。
+ */
+export interface SessionTimingValue {
+  /** 毫秒数；不可用时为 undefined */
+  ms?: number
+  /** 是否为估算值（落盘时间戳不保证精确时为 true） */
+  estimated: boolean
+  /** 不可用原因；可用时为 undefined */
+  unavailableReason?: string
+}
+
+/** 工具耗时来源：SDK 上报值精确；落盘时间戳配对得到的只能是估算。 */
+export type SessionTimingDurationSource = 'sdk-reported' | 'persisted-pair' | 'unavailable'
+
+/** 单个工具调用的耗时明细 */
+export interface SessionTimingToolCall {
+  /** tool_use 块自身的 id */
+  toolUseId: string
+  /** 工具名（缺失时为 'tool'） */
+  name: string
+  /** tool_use 所在 assistant 消息的落盘时间戳 */
+  startedAt?: number
+  /** 对应 tool_result 所在 user 消息的落盘时间戳 */
+  endedAt?: number
+  /** 有效耗时：优先 SDK 上报值，否则按 id 配对相减 */
+  durationMs?: number
+  /** 有效耗时来源 */
+  durationSource: SessionTimingDurationSource
+  /** 是否估算值（persisted-pair 一律视为估算） */
+  estimated: boolean
+}
+
+/** 没有回传结果的工具调用（有 tool_use 但没有配对 tool_result） */
+export interface SessionTimingUnreturnedToolUse {
+  /** tool_use 块自身的 id */
+  toolUseId: string
+  /** 工具名 */
+  name: string
+  /** 所在 assistant 消息的时间戳（若有） */
+  startedAt?: number
+}
+
+/** 六种耗时口径的完整明细 */
+export interface SessionTimingView {
+  /** 自然时长：首末带时间戳消息的间隔（含用户离线与跨日等待） */
+  wallClock: SessionTimingValue
+  /** Agent 活跃执行时间：Σ 各轮 result 的耗时（主口径） */
+  active: SessionTimingValue
+  /** 用户等待时间 */
+  userWait: SessionTimingValue
+  /** 模型时间（当前落盘数据无法精确计算） */
+  model: SessionTimingValue
+  /** 工具时间（按 tool_use.id 配对的估算值） */
+  tool: SessionTimingValue
+  /** 外部确认时间（当前落盘数据无法区分） */
+  externalWait: SessionTimingValue
+  /** 参与统计的轮次数 */
+  turnCount: number
+  /** 逐个工具调用的配对明细 */
+  toolTimings: SessionTimingToolCall[]
+  /** 未回传的工具调用 */
+  unreturnedToolUses: SessionTimingUnreturnedToolUse[]
+  /** 最后一轮没有 result（被中断）时的未知状态说明 */
+  interruptedTail?: string
+  /** fork 继承的父会话 id（存在继承消息时有值） */
+  inheritedFromSessionId?: string
+  /** 被跳过的继承消息条数 */
+  inheritedMessageCount: number
+  /** 继承区间（首末时间戳），用于在报告中标注来源 */
+  inheritedRange?: { from: number; to: number }
+}
+
+/** 耗时报告：主口径为 Agent 活跃执行时间，自然时长仅作辅助信息 */
+export interface SessionTimingReportView {
+  /** 报告主口径 */
+  primary: { label: 'Agent 活跃执行时间'; value: SessionTimingValue }
+  /** 辅助信息：自然时长 */
+  auxiliary: { label: '自然时长'; value: SessionTimingValue }
+  /** 其余口径明细 */
+  detail: SessionTimingView
+}
+
+/**
+ * 会话耗时查询结果。
+ *
+ * - `ready`：正常返回报告；
+ * - `no-data`：会话存在但还没有可统计的消息（空态，不是错误）；
+ * - `error`：读取失败，`reason` 给出可读原因。
+ */
+export type SessionTimingSnapshot =
+  | { sessionId: string; status: 'ready'; report: SessionTimingReportView }
+  | { sessionId: string; status: 'no-data'; reason: string }
+  | { sessionId: string; status: 'error'; reason: string }

@@ -6,7 +6,7 @@
 
 import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import { Check, ChevronDown, PanelRight, Pencil, Split, X } from 'lucide-react'
+import { Check, ChevronDown, PanelRight, Pencil, Split, Timer, X } from 'lucide-react'
 import { agentSessionsAtom, agentSideTemporaryAgentMapAtom, agentDiffPanelTabAtom, currentSessionSidePanelOpenAtom, getExplorationSidePanelTab } from '@/atoms/agent-atoms'
 import { tabsAtom, updateTabTitle } from '@/atoms/tab-atoms'
 import { replaceAgentSessionInFreshnessOrder } from '@/lib/agent-session-list'
@@ -17,6 +17,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { SessionTimingDetails } from './SessionTimingDetails'
 
 /** AgentHeader 属性接口 */
 interface AgentHeaderProps {
@@ -33,6 +34,8 @@ export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement
   const [isRightPanelOpen, setRightPanelOpen] = useAtom(currentSessionSidePanelOpenAtom)
   const [editing, setEditing] = React.useState(false)
   const [editTitle, setEditTitle] = React.useState('')
+  /** 耗时统计弹窗开关（issue #43） */
+  const [timingOpen, setTimingOpen] = React.useState(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
 
   const explorationBranches = React.useMemo(() => sessions
@@ -145,6 +148,10 @@ export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement
               <Pencil className="size-3.5" />
               重命名
             </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setTimingOpen(true)}>
+              <Timer className="size-3.5" />
+              耗时统计
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       )}
@@ -187,6 +194,11 @@ export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement
           <PanelRight className="size-4" />
         </button>
       )}
+      <SessionTimingDetails
+        sessionId={sessionId}
+        open={timingOpen}
+        onOpenChange={setTimingOpen}
+      />
     </div>
   )
 }
