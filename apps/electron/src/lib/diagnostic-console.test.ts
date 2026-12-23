@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { installDiagnosticConsole, refineTransportLog, scrubCredentialFragments, serializeDiagnosticValues } from './diagnostic-console'
+import { installDiagnosticConsole, refineDiagnosticLog, scrubCredentialFragments, serializeDiagnosticValues } from './diagnostic-console'
 
 describe('诊断 Console 采集', () => {
   test('Given 原始 Console When 采集四种级别 Then 保留原输出并传递 Error 对象', () => {
@@ -44,22 +44,38 @@ describe('诊断 Console 采集', () => {
   })
 })
 
-describe('传输层超时日志分级', () => {
-  test('Given WS 通道用普通级别输出 15 秒超时 When 写入诊断日志 Then 提升为告警并补齐超时与重连状态', () => {
-    const refined = refineTransportLog('log', ['[ws]', 'timeout of 15000ms exceeded'])
+describe('飞书长连接拉取地址超时的日志归因', () => {
+  test('Given 飞书 SDK 默认 logger 用普通级别输出 15 秒超时 When 写入诊断日志 Then 提升为告警并标明是 IM 后台重连而非模型请求', () => {
+    const values = ['[error]:', '[ws]', 'timeout of 15000ms exceeded']
+    const refined = refineDiagnosticLog('log', values)
     expect(refined.level).toBe('warn')
     const text = refined.values.join(' ')
-    expect(text).toContain('[传输层]')
+    expect(text).toContain('[飞书 Bridge]')
+    expect(text).toContain('开放平台长连接地址拉取超时')
     expect(text).toContain('15000ms')
-    expect(text).toContain('结果未知')
-    expect(text).toContain('重连')
+    expect(text).toContain('SDK 将在后台自动重连')
+    expect(text).toContain('不是模型或 Agent 请求超时')
+    expect(text).not.toContain('[传输层]')
+    expect(refined.values.slice(1)).toEqual(values)
   })
 
-  test('Given 已是告警或与传输无关的普通日志 When 分级 Then 保持原级别与内容', () => {
-    expect(refineTransportLog('warn', ['[ws]', 'timeout of 15000ms exceeded']).level).toBe('warn')
-    const unrelated = refineTransportLog('log', ['[Agent] 普通进度'])
-    expect(unrelated.level).toBe('log')
-    expect(unrelated.values).toEqual(['[Agent] 普通进度'])
+  test('Given 渲染进程把 SDK 错误序列化成嵌套数组 When 归因 Then 同样识别为飞书长连接超时', () => {
+    const refined = refineDiagnosticLog('log', ['[error]:', ['[ws]', 'timeout of 15000ms exceeded']])
+    expect(refined.level).toBe('warn')
+    expect(refined.values[0]).toContain('[飞书 Bridge]')
+    expect(refined.values[0]).toContain('15000ms')
+  })
+
+  test('Given 缺少飞书 SDK 错误前缀或不是拉取超时 When 归因 Then 保持原级别与内容', () => {
+    const genericWs = ['[ws]', 'timeout of 15000ms exceeded']
+    expect(refineDiagnosticLog('log', genericWs)).toEqual({ level: 'log', values: genericWs })
+    const handshakeFailed = ['[error]:', '[ws]', 'ws connect failed']
+    expect(refineDiagnosticLog('log', handshakeFailed)).toEqual({ level: 'log', values: handshakeFailed })
+    const unrelated = ['[Agent] 普通进度']
+    expect(refineDiagnosticLog('log', unrelated)).toEqual({ level: 'log', values: unrelated })
+    const alreadyWarn = refineDiagnosticLog('warn', ['[error]:', '[ws]', 'timeout of 15000ms exceeded'])
+    expect(alreadyWarn.level).toBe('warn')
+    expect(alreadyWarn.values[0]).toBe('[error]:')
   })
 
   test('Given 日志含 key/token 与 Authorization When 脱敏 Then 仅保留参数名', () => {

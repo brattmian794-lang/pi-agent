@@ -61,8 +61,11 @@ export function serializeDiagnosticValues(values: unknown[]): string[] {
   return result
 }
 
-const TRANSPORT_CHANNEL_PATTERN = /\[ws\]|websocket/i
-const TRANSPORT_TIMEOUT_PATTERN = /(?:timeout of|timed out after)\s+(\d+)\s*ms/i
+/**
+ * 飞书 SDK 默认 logger 用 console.log('[error]:', '[ws]', e.message) 输出错误；
+ * 其中 [ws] 加 axios 超时文案只来自 WSClient.pullConnectConfig 拉取长连接地址。
+ */
+const LARK_WS_PULL_TIMEOUT_PATTERN = /\[error\]:\s*(?:\[\s*)?["']?\[ws\][^\n]*?(?:timeout of|timed out after)\s+(\d+)\s*ms/i
 
 /** 去掉日志里的凭据片段：URL 中的 key/token 参数与 Authorization 头。 */
 export function scrubCredentialFragments(text: string): string {
@@ -72,18 +75,17 @@ export function scrubCredentialFragments(text: string): string {
 }
 
 /**
- * 底层库（如 Pi SDK 的 WS 通道）用 console.log 写出传输层超时，
- * 这里提升为可筛选的告警级，并补齐不含凭据的连接上下文与重连状态说明。
+ * 修正被 SDK 普通 console.log 掩盖的日志级别与归因。
+ * 飞书长连接拉取地址超时属于 IM 后台重连，不能标注成模型或 Agent 的 WebSocket 请求超时。
  */
-export function refineTransportLog(
+export function refineDiagnosticLog(
   level: DiagnosticLogLevel,
   values: unknown[],
 ): { level: DiagnosticLogLevel; values: unknown[] } {
   if (level === 'warn' || level === 'error') return { level, values }
-  const text = serializeDiagnosticValues(values).join(' ')
-  if (!TRANSPORT_CHANNEL_PATTERN.test(text) || !TRANSPORT_TIMEOUT_PATTERN.test(text)) return { level, values }
-  const timeoutMs = TRANSPORT_TIMEOUT_PATTERN.exec(text)?.[1] ?? '未知'
-  const note = `[传输层] WebSocket 请求超时（${timeoutMs}ms）：本次连接结果未知，是否已重连需由后续运行时事件确认`
+  const timeoutMs = LARK_WS_PULL_TIMEOUT_PATTERN.exec(serializeDiagnosticValues(values).join(' '))?.[1]
+  if (!timeoutMs) return { level, values }
+  const note = `[飞书 Bridge] 开放平台长连接地址拉取超时（${timeoutMs}ms）：飞书 WS 地址拉取失败，SDK 将在后台自动重连；这是 IM 长连接重连，不是模型或 Agent 请求超时`
   return {
     level: 'warn',
     values: [note, ...values.map((value) => (typeof value === 'string' ? scrubCredentialFragments(value) : value))],

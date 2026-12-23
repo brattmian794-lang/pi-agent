@@ -99,6 +99,7 @@ import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-re
 import { getFeishuApiBaseUrl, normalizeFeishuDomain } from './feishu-domain'
 import { isTransientNetworkError } from './error-patterns'
 import { StartRetryController } from './start-retry'
+import { closeLarkChannel, FEISHU_RECONNECT_GRACE_MS, FEISHU_WS_CLIENT_OPTIONS } from './feishu/ws-resilience'
 
 // ===== 类型定义 =====
 
@@ -165,6 +166,8 @@ class FeishuBridge {
    * Bridge 自己退避重试；重试耗尽后再落 error 交回自愈守护。
    */
   private readonly startRetry = new StartRetryController()
+  /** 运行中长连接断开后的自愈看门狗；超过宽限仍未重连则落 error 交回 bridge-registry。 */
+  private reconnectWatchdog: ReturnType<typeof setTimeout> | null = null
   /** 生命周期代号：stop() 递增，用于阻止已排期的重试在停止后复活连接。 */
   private lifecycle = 0
 
@@ -243,10 +246,14 @@ class FeishuBridge {
 
     // 记录本次启动代次：stop() 会递增 lifecycle，晚到的重试回调因此不会复活连接。
     const generation = this.lifecycle
+    // 上一次失败尝试可能留下仍在后台重连的 SDK 实例；重建前先关闭，避免孤儿连接继续产生超时。
+    this.clearReconnectWatchdog()
+    this.releaseCurrentChannel()
     // 本次启动已经在进行，取消挂起的退避重试，避免自愈守护的强制恢复与本模块重试同时发起连接
     this.startRetry.cancel()
     this.updateStatus({ status: 'connecting' })
 
+    let channel: import('@larksuiteoapi/node-sdk').LarkChannel | null = null
     try {
       const plainSecret = getDecryptedBotAppSecret(this.botConfig.id)
       const lark = await import('@larksuiteoapi/node-sdk')
@@ -257,7 +264,7 @@ class FeishuBridge {
       // 关键收益：channel.on({cardAction}) 能拿到卡片按钮回调（老 WSClient.handleEventData
       // 只处理 MessageType.event 通道，会直接丢掉 MessageType.card 帧）
       // 其余调用通过 channel.rawClient 路由，所有现有 client.* API 零改动
-      this.channel = lark.createLarkChannel({
+      channel = lark.createLarkChannel({
         appId,
         appSecret: plainSecret,
         domain: domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu,
@@ -271,8 +278,12 @@ class FeishuBridge {
         safety: { chatQueue: { enabled: false } },
         // 接 raw event 用于把 NormalizedMessage 反构成旧 handleFeishuMessage 形态
         includeRawEvent: true,
+        // 启用 SDK 的握手超时与半开连接心跳看门狗
+        ...FEISHU_WS_CLIENT_OPTIONS,
       })
-      this.client = this.channel.rawClient
+      const larkChannel = channel
+      this.channel = larkChannel
+      this.client = larkChannel.rawClient
 
       // 获取 Bot 自身的 open_id（用于群聊 @Bot 精确检测）
       try {
@@ -299,7 +310,7 @@ class FeishuBridge {
       // 注册消息接收（cardAction 暂时不接：飞书 cardAction 不通过长连接推送，
       // 需要单独配置 HTTP 回调 URL；本期保留 LarkChannel 抽象但卡片改用文本
       // 命令 /stop 终止，未来 Phase 3 权限审批做差异化时再评估）
-      this.channel.on({
+      larkChannel.on({
         message: (msg) => {
           // 把 NormalizedMessage 反构成旧 handleFeishuMessage 期望的 raw 形态，
           // 这样 700 行业务逻辑一行不动；msg.raw 含原始 RawMessageEvent 全字段
@@ -308,9 +319,21 @@ class FeishuBridge {
             console.error('[飞书 Bridge] 处理消息异常:', redactSensitiveLogValue(error))
           })
         },
+        reconnecting: () => {
+          if (this.channel !== larkChannel) return
+          this.updateStatus({ status: 'connecting' })
+          this.armReconnectWatchdog(larkChannel)
+          console.warn('[飞书 Bridge] 长连接已断开，SDK 正在后台重连')
+        },
+        reconnected: () => {
+          if (this.channel !== larkChannel) return
+          this.clearReconnectWatchdog()
+          this.updateStatus({ status: 'connected', connectedAt: Date.now() })
+          console.log('[飞书 Bridge] 长连接已重连')
+        },
       })
 
-      await this.channel.connect()
+      await larkChannel.connect()
 
       // 注册 EventBus 监听器
       this.eventBusUnsubscribe = agentEventBus.on((sessionId, payload) => {
@@ -333,6 +356,8 @@ class FeishuBridge {
         console.log('[飞书 Bridge] 已连接')
       }
     } catch (error) {
+      // 握手超时只让外层 connect() 失败，SDK 内部仍会自动重连；这里主动关闭，改由本模块退避重试。
+      if (channel && this.channel === channel) this.releaseCurrentChannel()
       const rawMessage = error instanceof Error ? error.message : String(error)
       const message = redactSensitiveLogText(rawMessage)
       // 系统解锁/唤醒瞬间网络尚未就绪（如 connect ETIMEDOUT）属于可自愈失败：
@@ -363,23 +388,45 @@ class FeishuBridge {
     }
   }
 
+  /** 关闭当前 channel 并清空引用；用于停止、重建与启动失败收尾。 */
+  private releaseCurrentChannel(): void {
+    const channel = this.channel
+    this.channel = null
+    this.client = null
+    closeLarkChannel(channel)
+  }
+
+  private armReconnectWatchdog(channel: import('@larksuiteoapi/node-sdk').LarkChannel): void {
+    this.clearReconnectWatchdog()
+    const timer = setTimeout(() => {
+      this.reconnectWatchdog = null
+      if (this.channel !== channel) return
+      const message = `飞书长连接在 ${Math.round(FEISHU_RECONNECT_GRACE_MS / 1000)} 秒内未恢复，交由自愈守护重建`
+      this.updateStatus({ status: 'error', errorMessage: message })
+      console.warn(`[飞书 Bridge] ${message}`)
+    }, FEISHU_RECONNECT_GRACE_MS)
+    timer.unref?.()
+    this.reconnectWatchdog = timer
+  }
+
+  private clearReconnectWatchdog(): void {
+    if (!this.reconnectWatchdog) return
+    clearTimeout(this.reconnectWatchdog)
+    this.reconnectWatchdog = null
+  }
+
   stop(): void {
     // 先作废生命周期并取消挂起的退避重试，避免停止后又自行连回来
     this.lifecycle += 1
     this.startRetry.reset()
+    this.clearReconnectWatchdog()
 
     // 取消 EventBus 监听
     this.eventBusUnsubscribe?.()
     this.eventBusUnsubscribe = null
 
     // 关闭 LarkChannel（含底层 WSClient）
-    if (this.channel) {
-      void this.channel.disconnect().catch(() => {
-        // 忽略关闭时的错误
-      })
-      this.channel = null
-    }
-    this.client = null
+    this.releaseCurrentChannel()
 
     // 清理状态
     this.chatBindings.clear()

@@ -7,7 +7,7 @@ import { DiagnosticLog } from './diagnostic-log'
 import { DiagnosticController, isDiagnosticSender } from './diagnostic-controller'
 import { getSettings, updateSettings } from './settings-service'
 import { getMainWindow } from './main-window-store'
-import { installDiagnosticConsole, refineTransportLog } from '../../lib/diagnostic-console'
+import { installDiagnosticConsole, refineDiagnosticLog } from '../../lib/diagnostic-console'
 
 let controller: DiagnosticController | undefined
 
@@ -36,7 +36,7 @@ export function initializeDiagnostics(): void {
     metadata: { version: app.getVersion(), platform: process.platform, arch: process.arch },
   })
   installDiagnosticConsole(console, (level, values) => {
-    const refined = refineTransportLog(level, values)
+    const refined = refineDiagnosticLog(level, values)
     log.write('main', refined.level, refined.values)
   })
 }
