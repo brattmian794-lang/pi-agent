@@ -74,6 +74,11 @@ extraResources:
     to: officecli
     filter:
       - "**/*"
+  # PM 工作流包：commands 编译后的自包含 Pi Skills，由 Skills 页面按工作区显式安装。
+  - from: resources/pm-skills
+    to: pm-skills
+    filter:
+      - "**/*"
   # 默认 Skills 模板（首次启动时同步到 ~/.proma/default-skills/）
   - from: default-skills
     to: default-skills

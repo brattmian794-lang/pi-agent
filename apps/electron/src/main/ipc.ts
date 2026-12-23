@@ -373,6 +373,7 @@ import {
   removeWorktreeRepo,
   cleanupStaleWorkspaceAttachedPaths,
 } from './lib/agent-workspace-manager'
+import { getPmSkillsPackInfo, installPmSkillsPack } from './lib/pm-skills-pack'
 import { movePathSafely } from './lib/file-move-service'
 import { subscribeWorkspaceMemoryChanges } from './lib/workspace-memory-change-watcher'
 import { confirmWorkspaceMemoryWindowClose, markWorkspaceMemoryWindowReady } from './lib/workspace-memory-window'
@@ -3401,6 +3402,22 @@ export function registerIpcHandlers(): void {
     AGENT_IPC_CHANNELS.GET_SKILLS,
     async (_, workspaceSlug: string): Promise<SkillMeta[]> => {
       return getAllWorkspaceSkills(workspaceSlug)
+    }
+  )
+
+  // 获取随应用分发的 PM 工作流包状态；仅读取，不创建目录或自动安装
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.GET_PM_SKILLS_PACK,
+    async (_, workspaceSlug: string) => {
+      return getPmSkillsPackInfo(workspaceSlug)
+    }
+  )
+
+  // 显式安装或更新 PM 工作流；不覆盖同名自建 Skill，不改变停用状态
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.INSTALL_PM_SKILLS_PACK,
+    async (_, workspaceSlug: string) => {
+      return installPmSkillsPack(workspaceSlug)
     }
   )
 

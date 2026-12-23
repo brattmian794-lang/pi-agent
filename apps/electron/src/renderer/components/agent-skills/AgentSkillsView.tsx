@@ -12,7 +12,7 @@
 import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { Blocks, ChevronDown, ChevronRight, Search, Plus, Store, FolderOpen, Check, Sparkles, Loader2 } from 'lucide-react'
+import { Blocks, Briefcase, ChevronDown, ChevronRight, Search, Plus, Store, FolderOpen, Check, Sparkles, Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import {
@@ -36,6 +36,7 @@ import { McpCard } from './McpCard'
 import { SkillDetailView } from './SkillDetailView'
 import { McpDetailView } from './McpDetailView'
 import { ImportSkillDialog } from './ImportSkillDialog'
+import { PmSkillsPackDialog } from './PmSkillsPackDialog'
 import { WorkspaceMemoryTab } from './WorkspaceMemoryTab'
 import { groupSkills } from './skillGrouping'
 import { EMBEDDED_CATALOG_TWO_COLUMN_MIN_WIDTH, IntegrationCatalog } from './IntegrationCatalog'
@@ -166,6 +167,7 @@ export function AgentSkillsView({
   const [showCreateMcp, setShowCreateMcp] = React.useState(false)
   const [selectedMcpName, setSelectedMcpName] = React.useState<string | null>(null)
   const [showImport, setShowImport] = React.useState(false)
+  const [showPmPack, setShowPmPack] = React.useState(false)
   const [wsPopoverOpen, setWsPopoverOpen] = React.useState(false)
   const [pendingDeleteSkill, setPendingDeleteSkill] = React.useState<SkillMeta | null>(null)
   const [pendingDeleteMcpName, setPendingDeleteMcpName] = React.useState<string | null>(null)
@@ -713,6 +715,19 @@ export function AgentSkillsView({
               </TooltipTrigger>
               <TooltipContent side="bottom">创建 Agent 会话，读取 SKILL.md 内容并补全 group</TooltipContent>
             </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => setShowPmPack(true)}
+                  className="flex h-8 items-center gap-1.5 rounded-lg border border-border/60 bg-content-area px-3 text-[13px] font-medium text-foreground/80 shadow-sm transition-colors hover:bg-foreground/[0.04]"
+                >
+                  <Briefcase size={14} />
+                  <span>PM 工作流</span>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">安装、更新或查看 PM 产品管理工作流</TooltipContent>
+            </Tooltip>
             <button
               type="button"
               onClick={() => setShowImport(true)}
@@ -840,6 +855,13 @@ export function AgentSkillsView({
         workspaceSlug={data.workspaceSlug}
         installedSkills={data.skills}
         onImported={() => bumpCapabilities((v) => v + 1)}
+      />
+
+      <PmSkillsPackDialog
+        open={showPmPack}
+        onOpenChange={setShowPmPack}
+        workspaceSlug={data.workspaceSlug}
+        onChanged={() => bumpCapabilities((v) => v + 1)}
       />
     </div>
   )

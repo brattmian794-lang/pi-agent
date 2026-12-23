@@ -1,0 +1,527 @@
+{
+  "schemaVersion": 1,
+  "packId": "pm-skills",
+  "version": "2.3.0",
+  "source": {
+    "repository": "https://github.com/phuryn/pm-skills",
+    "tag": "v2.3.0",
+    "commit": "9af7bfd0bc47fdad43c2eaa7a43cd13918e7aaef",
+    "license": "MIT"
+  },
+  "workflows": [
+    {
+      "id": "pm-data-analytics/analyze-cohorts",
+      "slug": "pm-wf-analyze-cohorts",
+      "name": "analyze-cohorts",
+      "domain": "pm-data-analytics",
+      "description": "Perform cohort analysis on user data — retention curves, feature adoption, and engagement trends",
+      "argumentHint": "<data file or description of what to analyze>",
+      "sourceSha256": "9797b6a9a2d2708b2a3165ad007a566c983a119a11508f25be1716e2afb2af44",
+      "dependencies": [
+        "cohort-analysis"
+      ]
+    },
+    {
+      "id": "pm-data-analytics/analyze-test",
+      "slug": "pm-wf-analyze-test",
+      "name": "analyze-test",
+      "domain": "pm-data-analytics",
+      "description": "Analyze A/B test results — statistical significance, sample size validation, and ship/extend/stop recommendations",
+      "argumentHint": "<test results as data, screenshot, or description>",
+      "sourceSha256": "a0c02034874a7eaa516b7b54dc26c29492c6a3314672bf220679dba05c4aaf01",
+      "dependencies": [
+        "ab-test-analysis"
+      ]
+    },
+    {
+      "id": "pm-data-analytics/write-query",
+      "slug": "pm-wf-write-query",
+      "name": "write-query",
+      "domain": "pm-data-analytics",
+      "description": "Generate SQL queries from natural language — supports BigQuery, PostgreSQL, MySQL, and more",
+      "argumentHint": "<what you want to know, in plain English>",
+      "sourceSha256": "60d98be6fc9eb6a46c0dd45c19ef33c5ab4aeab25d1f3a4eb2658e59cb8965dc",
+      "dependencies": [
+        "sql-queries"
+      ]
+    },
+    {
+      "id": "pm-execution/generate-data",
+      "slug": "pm-wf-generate-data",
+      "name": "generate-data",
+      "domain": "pm-execution",
+      "description": "Generate realistic dummy datasets for testing — CSV, JSON, SQL inserts, or Python scripts",
+      "argumentHint": "<description of the data you need>",
+      "sourceSha256": "2a8a9d9f0e636d41d88fbb074b4de9e4136628289b8197c2e0441baf6597f8a6",
+      "dependencies": [
+        "dummy-dataset"
+      ]
+    },
+    {
+      "id": "pm-execution/meeting-notes",
+      "slug": "pm-wf-meeting-notes",
+      "name": "meeting-notes",
+      "domain": "pm-execution",
+      "description": "Summarize a meeting transcript into structured notes with decisions, action items, and follow-ups",
+      "argumentHint": "<transcript or meeting notes>",
+      "sourceSha256": "9e0f2ef6a438d7207c12c729ca4ff79d8dd85d9a33d96a04ecee6fe1dbdb3241",
+      "dependencies": [
+        "summarize-meeting"
+      ]
+    },
+    {
+      "id": "pm-execution/plan-okrs",
+      "slug": "pm-wf-plan-okrs",
+      "name": "plan-okrs",
+      "domain": "pm-execution",
+      "description": "Brainstorm team-level OKRs aligned with company objectives — qualitative objectives with measurable key results",
+      "argumentHint": "<team, product area, or company objective>",
+      "sourceSha256": "f588cc207de8939faa53028e52b264365ec08f3dcece896dfab5049abc199bb9",
+      "dependencies": [
+        "brainstorm-okrs"
+      ]
+    },
+    {
+      "id": "pm-execution/pre-mortem",
+      "slug": "pm-wf-pre-mortem",
+      "name": "pre-mortem",
+      "domain": "pm-execution",
+      "description": "Run a pre-mortem risk analysis on a PRD, launch plan, or feature — identify what could go wrong before it does",
+      "argumentHint": "<PRD, plan, or feature description>",
+      "sourceSha256": "974dd683463c0fd9f86573f0232c6bc324325574e384da2fc2d7eeaf3c86c404",
+      "dependencies": [
+        "pre-mortem"
+      ]
+    },
+    {
+      "id": "pm-execution/red-team-prd",
+      "slug": "pm-wf-red-team-prd",
+      "name": "red-team-prd",
+      "domain": "pm-execution",
+      "description": "Red-team a PRD, roadmap, or strategy — attack its load-bearing assumptions and return the cheapest test for each before you commit",
+      "argumentHint": "<PRD, roadmap, strategy, or the current doc>",
+      "sourceSha256": "b6964aa7027ebfd40bba9340735ebbf85d00780d00b90c29d4b4bd6a6082d7f7",
+      "dependencies": [
+        "strategy-red-team"
+      ]
+    },
+    {
+      "id": "pm-execution/sprint",
+      "slug": "pm-wf-sprint",
+      "name": "sprint",
+      "domain": "pm-execution",
+      "description": "Sprint lifecycle — plan a sprint, run a retrospective, or generate release notes",
+      "argumentHint": "[plan|retro|release-notes] <context>",
+      "sourceSha256": "783a6a73c3037b909aa00356d9e3fea9c6d276aa98ddd7713eedc9d9a5678006",
+      "dependencies": [
+        "release-notes",
+        "retro",
+        "sprint-plan"
+      ]
+    },
+    {
+      "id": "pm-execution/stakeholder-map",
+      "slug": "pm-wf-stakeholder-map",
+      "name": "stakeholder-map",
+      "domain": "pm-execution",
+      "description": "Map stakeholders on a Power × Interest grid and create a tailored communication plan",
+      "argumentHint": "<project, initiative, or launch>",
+      "sourceSha256": "e294ee703571ade53d18820313c92539574b0112df0222fea9db7c5311bfd7aa",
+      "dependencies": [
+        "stakeholder-map"
+      ]
+    },
+    {
+      "id": "pm-execution/test-scenarios",
+      "slug": "pm-wf-test-scenarios",
+      "name": "test-scenarios",
+      "domain": "pm-execution",
+      "description": "Generate comprehensive test scenarios from user stories or feature specs — happy paths, edge cases, and error handling",
+      "argumentHint": "<user stories, feature spec, or description>",
+      "sourceSha256": "9f91a58140543a3bfe44b1b81d6b353c77abc38153577645a15eeb336ae2362e",
+      "dependencies": [
+        "test-scenarios"
+      ]
+    },
+    {
+      "id": "pm-execution/transform-roadmap",
+      "slug": "pm-wf-transform-roadmap",
+      "name": "transform-roadmap",
+      "domain": "pm-execution",
+      "description": "Convert a feature-based roadmap into an outcome-focused roadmap that communicates strategic intent",
+      "argumentHint": "<roadmap as text, file, or list of planned features>",
+      "sourceSha256": "4dc637d3337cb45b9ae9218334ffee77d2731083c0c59f2749feff3da179591c",
+      "dependencies": [
+        "outcome-roadmap"
+      ]
+    },
+    {
+      "id": "pm-execution/write-prd",
+      "slug": "pm-wf-write-prd",
+      "name": "write-prd",
+      "domain": "pm-execution",
+      "description": "Create a lean Product Requirements Document from a feature idea or problem statement, with a fuller spec on request",
+      "argumentHint": "<feature or problem statement>",
+      "sourceSha256": "c85ce5c40b73f79a557177f42c69fdc0d8938f9a951475a1bdbef73beba81951",
+      "dependencies": [
+        "create-prd"
+      ]
+    },
+    {
+      "id": "pm-execution/write-stories",
+      "slug": "pm-wf-write-stories",
+      "name": "write-stories",
+      "domain": "pm-execution",
+      "description": "Break a feature into backlog items — user stories, job stories, or WWA format with acceptance criteria",
+      "argumentHint": "[user|job|wwa] <feature description or PRD>",
+      "sourceSha256": "9d74165561d627d461f504cbf677fa976b19ef221ee25c12454050161938e2dc",
+      "dependencies": [
+        "job-stories",
+        "user-stories",
+        "wwas"
+      ]
+    },
+    {
+      "id": "pm-go-to-market/battlecard",
+      "slug": "pm-wf-battlecard",
+      "name": "battlecard",
+      "domain": "pm-go-to-market",
+      "description": "Create a sales-ready competitive battlecard — positioning, feature comparison, objection handling, and win strategies",
+      "argumentHint": "<your product> vs <competitor>",
+      "sourceSha256": "5af497ba2027b403c33571eea786879f130e0cf5b5dd5b7d49c1d8ecb05c056d",
+      "dependencies": [
+        "competitive-battlecard"
+      ]
+    },
+    {
+      "id": "pm-go-to-market/growth-strategy",
+      "slug": "pm-wf-growth-strategy",
+      "name": "growth-strategy",
+      "domain": "pm-go-to-market",
+      "description": "Design sustainable growth mechanisms — growth loops and GTM motions for product-led and sales-led strategies",
+      "argumentHint": "<product or growth challenge>",
+      "sourceSha256": "1af062a68c372cbb3d1018cf24ba98dccaa37e95185e060bcc7729bf94f3a663",
+      "dependencies": [
+        "growth-loops",
+        "gtm-motions"
+      ]
+    },
+    {
+      "id": "pm-go-to-market/plan-launch",
+      "slug": "pm-wf-plan-launch",
+      "name": "plan-launch",
+      "domain": "pm-go-to-market",
+      "description": "Create a full go-to-market strategy — beachhead segment, ICP, messaging, channels, and launch plan",
+      "argumentHint": "<product or feature to launch>",
+      "sourceSha256": "92d0fdb7c0c71ae75a5461b44173fe69130cadaa021478a85bcd3b8e6e09180e",
+      "dependencies": [
+        "beachhead-segment",
+        "gtm-strategy",
+        "ideal-customer-profile"
+      ]
+    },
+    {
+      "id": "pm-market-research/analyze-feedback",
+      "slug": "pm-wf-analyze-feedback",
+      "name": "analyze-feedback",
+      "domain": "pm-market-research",
+      "description": "Analyze user feedback at scale — sentiment analysis, theme extraction, and segment-level insights",
+      "argumentHint": "<feedback data as CSV, text, or file>",
+      "sourceSha256": "0aacecf06fca80a44fa0a39c1371eb4b9c07f9cef11d5de4593ed4ad6ea73d60",
+      "dependencies": [
+        "sentiment-analysis"
+      ]
+    },
+    {
+      "id": "pm-market-research/competitive-analysis",
+      "slug": "pm-wf-competitive-analysis",
+      "name": "competitive-analysis",
+      "domain": "pm-market-research",
+      "description": "Analyze the competitive landscape — identify competitors, compare strengths and weaknesses, find differentiation opportunities",
+      "argumentHint": "<your product or market>",
+      "sourceSha256": "e121c10559afcd419ec328fb26038e0b7244a52efc747248b497a5a9e2e1331e",
+      "dependencies": [
+        "competitor-analysis"
+      ]
+    },
+    {
+      "id": "pm-market-research/research-users",
+      "slug": "pm-wf-research-users",
+      "name": "research-users",
+      "domain": "pm-market-research",
+      "description": "Comprehensive user research — build personas, segment users, and map the customer journey from research data",
+      "argumentHint": "<research data, survey results, or product description>",
+      "sourceSha256": "bf5d9fbf1eec2c25ca50efa1a97ee47af017f75a012758c49ad4d4f05451b5a4",
+      "dependencies": [
+        "customer-journey-map",
+        "market-segments",
+        "user-personas",
+        "user-segmentation"
+      ]
+    },
+    {
+      "id": "pm-marketing-growth/market-product",
+      "slug": "pm-wf-market-product",
+      "name": "market-product",
+      "domain": "pm-marketing-growth",
+      "description": "Brainstorm marketing ideas, positioning, value prop statements, and product names — creative marketing toolkit",
+      "argumentHint": "<product or marketing challenge>",
+      "sourceSha256": "0b4d5cd313e142ef923b4580f294224a50d258440186102b31c8c3224255bea6",
+      "dependencies": [
+        "marketing-ideas",
+        "positioning-ideas",
+        "product-name",
+        "value-prop-statements"
+      ]
+    },
+    {
+      "id": "pm-marketing-growth/north-star",
+      "slug": "pm-wf-north-star",
+      "name": "north-star",
+      "domain": "pm-marketing-growth",
+      "description": "Define your North Star Metric and supporting input metrics — classify the business game and validate against best practices",
+      "argumentHint": "<product or business>",
+      "sourceSha256": "d87780949b647a5696c0b028033bfb95142c0f8b37c323fb7df28da810bb67ac",
+      "dependencies": [
+        "north-star-metric"
+      ]
+    },
+    {
+      "id": "pm-product-discovery/brainstorm",
+      "slug": "pm-wf-brainstorm",
+      "name": "brainstorm",
+      "domain": "pm-product-discovery",
+      "description": "Brainstorm product ideas or experiments from PM, Designer, and Engineer perspectives — for existing or new products",
+      "argumentHint": "[ideas|experiments] [existing|new] <product or feature description>",
+      "sourceSha256": "83e279a1f92c505779d1f8acd8f91f7b0e788062b0abc7d0114aa17f2a89e770",
+      "dependencies": [
+        "brainstorm-experiments-existing",
+        "brainstorm-experiments-new",
+        "brainstorm-ideas-existing",
+        "brainstorm-ideas-new",
+        "identify-assumptions-existing",
+        "identify-assumptions-new",
+        "prioritization-frameworks",
+        "prioritize-features"
+      ]
+    },
+    {
+      "id": "pm-product-discovery/discover",
+      "slug": "pm-wf-discover",
+      "name": "discover",
+      "domain": "pm-product-discovery",
+      "description": "Run a full product discovery cycle — from ideation through assumption mapping to experiment design",
+      "argumentHint": "<product or feature idea>",
+      "sourceSha256": "2a21be983e417fab9b2ccebfca8f5fdd82bee6b57a2389ddcbe4fa102d4ffbf1",
+      "dependencies": [
+        "brainstorm-experiments-existing",
+        "brainstorm-experiments-new",
+        "brainstorm-ideas-existing",
+        "brainstorm-ideas-new",
+        "identify-assumptions-existing",
+        "identify-assumptions-new",
+        "prioritization-frameworks",
+        "prioritize-assumptions"
+      ]
+    },
+    {
+      "id": "pm-product-discovery/interview",
+      "slug": "pm-wf-interview",
+      "name": "interview",
+      "domain": "pm-product-discovery",
+      "description": "Prepare a customer interview script or summarize an interview transcript into structured insights",
+      "argumentHint": "[prep|summarize] <topic or transcript>",
+      "sourceSha256": "6c17ebf6963cfad82fc22c10d14b7906242432ee64e9282e727b1f3a3abc33e3",
+      "dependencies": [
+        "interview-script",
+        "summarize-interview"
+      ]
+    },
+    {
+      "id": "pm-product-discovery/setup-metrics",
+      "slug": "pm-wf-setup-metrics",
+      "name": "setup-metrics",
+      "domain": "pm-product-discovery",
+      "description": "Design a product metrics dashboard with North Star metric, input metrics, health metrics, and alert thresholds",
+      "argumentHint": "<product or feature area>",
+      "sourceSha256": "f6e6f4542842f02f20f40a35c9be4950cd158cc303380c591a4e3e9ba022fab6",
+      "dependencies": [
+        "metrics-dashboard"
+      ]
+    },
+    {
+      "id": "pm-product-discovery/triage-requests",
+      "slug": "pm-wf-triage-requests",
+      "name": "triage-requests",
+      "domain": "pm-product-discovery",
+      "description": "Analyze, categorize, and prioritize a batch of feature requests from customers or stakeholders",
+      "argumentHint": "<feature requests as text, file, or paste>",
+      "sourceSha256": "cf37cd65e895e75f476eda23c113837d3c0c95c54f43f6ab1d3f4fb492156c0b",
+      "dependencies": [
+        "analyze-feature-requests",
+        "prioritization-frameworks",
+        "prioritize-features"
+      ]
+    },
+    {
+      "id": "pm-product-strategy/business-model",
+      "slug": "pm-wf-business-model",
+      "name": "business-model",
+      "domain": "pm-product-strategy",
+      "description": "Explore business models using Lean Canvas, Business Model Canvas, Startup Canvas, or Value Proposition frameworks",
+      "argumentHint": "[lean|full|startup|value-prop] <product or business>",
+      "sourceSha256": "9ca337862ea75231da36d4bec41c85d651a10067f77e5b4f5eb4d1c6c45300d8",
+      "dependencies": [
+        "business-model",
+        "lean-canvas",
+        "startup-canvas",
+        "value-proposition"
+      ]
+    },
+    {
+      "id": "pm-product-strategy/market-scan",
+      "slug": "pm-wf-market-scan",
+      "name": "market-scan",
+      "domain": "pm-product-strategy",
+      "description": "Comprehensive macro environment analysis — SWOT, PESTLE, Porter's Five Forces, and Ansoff Matrix in one scan",
+      "argumentHint": "<product, market, or industry>",
+      "sourceSha256": "7ec9b01804b33292b5bd69aa91a3f2bbc8dbad499140ce77649af7a364029278",
+      "dependencies": [
+        "ansoff-matrix",
+        "pestle-analysis",
+        "porters-five-forces",
+        "swot-analysis"
+      ]
+    },
+    {
+      "id": "pm-product-strategy/pricing",
+      "slug": "pm-wf-pricing",
+      "name": "pricing",
+      "domain": "pm-product-strategy",
+      "description": "Design a pricing strategy — models, competitive analysis, willingness-to-pay estimation, and pricing experiments",
+      "argumentHint": "<product or pricing question>",
+      "sourceSha256": "f0a68cfb8ce4b4c9151fa89ba8e51c8743386363ec9115137e25ea3dc26bcea4",
+      "dependencies": [
+        "monetization-strategy",
+        "pricing-strategy"
+      ]
+    },
+    {
+      "id": "pm-product-strategy/strategy",
+      "slug": "pm-wf-strategy",
+      "name": "strategy",
+      "domain": "pm-product-strategy",
+      "description": "Create a comprehensive product strategy using the 9-section Strategy Canvas — from vision to defensibility",
+      "argumentHint": "<product or company>",
+      "sourceSha256": "46f38d52d574c72c69cc3e0d3614ecc95424d4826c5739aac62a696a04964675",
+      "dependencies": [
+        "product-strategy",
+        "product-vision"
+      ]
+    },
+    {
+      "id": "pm-product-strategy/value-proposition",
+      "slug": "pm-wf-value-proposition",
+      "name": "value-proposition",
+      "domain": "pm-product-strategy",
+      "description": "Design a value proposition using the 6-part JTBD template — Who, Why, What before, How, What after, Alternatives",
+      "argumentHint": "<product or feature>",
+      "sourceSha256": "84af12101c6536c07bb387f2edea3b613cb00175a85e25dd467bcf28dfb5cee3",
+      "dependencies": [
+        "value-proposition"
+      ]
+    },
+    {
+      "id": "pm-toolkit/draft-nda",
+      "slug": "pm-wf-draft-nda",
+      "name": "draft-nda",
+      "domain": "pm-toolkit",
+      "description": "Draft a Non-Disclosure Agreement between two parties with jurisdiction-appropriate clauses",
+      "argumentHint": "<parties and context>",
+      "sourceSha256": "bf3b3bf21ca1a2ad7c0eaf2ce98274b5c7480d2bf7ea6bdc147c22ab6a372ccd",
+      "dependencies": [
+        "draft-nda"
+      ]
+    },
+    {
+      "id": "pm-toolkit/privacy-policy",
+      "slug": "pm-wf-privacy-policy",
+      "name": "privacy-policy",
+      "domain": "pm-toolkit",
+      "description": "Draft a privacy policy covering data collection, usage, storage, and compliance requirements",
+      "argumentHint": "<product and data handling context>",
+      "sourceSha256": "f40d2011c8a28900a9ff5831eddccc0816cf031c7b3168acec17fc2db64b80e7",
+      "dependencies": [
+        "privacy-policy"
+      ]
+    },
+    {
+      "id": "pm-toolkit/proofread",
+      "slug": "pm-wf-proofread",
+      "name": "proofread",
+      "domain": "pm-toolkit",
+      "description": "Check grammar, logic, and flow in any text — targeted fixes without rewriting",
+      "argumentHint": "<text to check>",
+      "sourceSha256": "b990e5e419d144816e5a58ffa6d45b176418609f274c8403cb17828177543860",
+      "dependencies": [
+        "grammar-check"
+      ]
+    },
+    {
+      "id": "pm-toolkit/review-resume",
+      "slug": "pm-wf-review-resume",
+      "name": "review-resume",
+      "domain": "pm-toolkit",
+      "description": "Comprehensive PM resume review against 10 best practices — structure, impact metrics, keywords, and actionable feedback",
+      "argumentHint": "<resume as text or file>",
+      "sourceSha256": "fa7244e3a5118b5c68a6fe43eb9a1dedccba8703309193f15e0f2fa7504d731f",
+      "dependencies": [
+        "review-resume"
+      ]
+    },
+    {
+      "id": "pm-toolkit/tailor-resume",
+      "slug": "pm-wf-tailor-resume",
+      "name": "tailor-resume",
+      "domain": "pm-toolkit",
+      "description": "Tailor a PM resume to a specific job description — keyword alignment, experience reframing, and strategic optimization",
+      "argumentHint": "<resume> + <job description>",
+      "sourceSha256": "554d20d35842e06602126e2ed390e89a3cc377bf2da6bb38346120bb1640a604",
+      "dependencies": [
+        "review-resume"
+      ]
+    }
+  ],
+  "skipped": [
+    {
+      "id": "pm-ai-shipping/derive-tests",
+      "domain": "pm-ai-shipping",
+      "name": "derive-tests",
+      "reason": "upstream-moved"
+    },
+    {
+      "id": "pm-ai-shipping/document-app",
+      "domain": "pm-ai-shipping",
+      "name": "document-app",
+      "reason": "upstream-moved"
+    },
+    {
+      "id": "pm-ai-shipping/performance-audit-static",
+      "domain": "pm-ai-shipping",
+      "name": "performance-audit-static",
+      "reason": "upstream-moved"
+    },
+    {
+      "id": "pm-ai-shipping/security-audit-static",
+      "domain": "pm-ai-shipping",
+      "name": "security-audit-static",
+      "reason": "upstream-moved"
+    },
+    {
+      "id": "pm-ai-shipping/ship-check",
+      "domain": "pm-ai-shipping",
+      "name": "ship-check",
+      "reason": "upstream-moved"
+    }
+  ]
+}

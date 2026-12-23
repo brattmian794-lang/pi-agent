@@ -763,6 +763,12 @@ export interface ElectronAPI {
   /** 获取工作区 Skill 列表（含活跃和不活跃） */
   getWorkspaceSkills: (workspaceSlug: string) => Promise<SkillMeta[]>
 
+  /** 获取随应用分发的 PM 工作流包状态 */
+  getPmSkillsPackInfo: (workspaceSlug: string) => Promise<import('@proma/shared').PmSkillsPackInfo>
+
+  /** 安装或更新 PM 工作流；保留同名自建 Skill 与停用状态 */
+  installPmSkillsPack: (workspaceSlug: string) => Promise<import('@proma/shared').PmSkillsPackInstallResult>
+
   /** 获取工作区 Skills 目录绝对路径 */
   getWorkspaceSkillsDir: (workspaceSlug: string) => Promise<string>
 
@@ -2182,6 +2188,14 @@ const electronAPI: ElectronAPI = {
 
   getWorkspaceSkills: (workspaceSlug: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_SKILLS, workspaceSlug)
+  },
+
+  getPmSkillsPackInfo: (workspaceSlug: string) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_PM_SKILLS_PACK, workspaceSlug)
+  },
+
+  installPmSkillsPack: (workspaceSlug: string) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.INSTALL_PM_SKILLS_PACK, workspaceSlug)
   },
 
   getWorkspaceSkillsDir: (workspaceSlug: string) => {

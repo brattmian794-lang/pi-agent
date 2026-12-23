@@ -1129,6 +1129,56 @@ export interface CliIntegrationStatus {
 
 // ===== Skill 元数据 =====
 
+/** PM 工作流包中的单个工作流状态 */
+export interface PmSkillsPackWorkflow {
+  id: string
+  slug: string
+  name: string
+  domain: string
+  description: string
+  argumentHint?: string
+  /** 活跃或停用目录中存在由本包管理的版本 */
+  installed: boolean
+  /** 由本包管理且内容与当前随应用分发的版本不同 */
+  updateAvailable: boolean
+  /** 活跃或停用目录中存在非本包管理的同名 Skill，或本包管理的副本已被修改；安装会保留现有内容 */
+  conflict?: boolean
+  /** 当前在活跃目录中启用；停用目录中的版本不计入 */
+  enabled?: boolean
+}
+
+/** 随应用分发的 PM 工作流包及其在工作区中的安装状态 */
+export interface PmSkillsPackInfo {
+  available: boolean
+  packId: string
+  version: string
+  sourceUrl: string
+  sourceCommit: string
+  workflowCount: number
+  installedCount: number
+  updatableCount: number
+  workflows: PmSkillsPackWorkflow[]
+  error?: string
+}
+
+/** 单个 PM 工作流的安装结果状态 */
+export type PmSkillsPackInstallStatus = 'installed' | 'updated' | 'skipped' | 'failed'
+
+export interface PmSkillsPackInstallItem {
+  slug: string
+  status: PmSkillsPackInstallStatus
+  reason?: string
+}
+
+/** PM 工作流包安装结果汇总；同名自建技能会 skipped 而不会被覆盖 */
+export interface PmSkillsPackInstallResult {
+  installed: number
+  updated: number
+  skipped: number
+  failed: number
+  items: PmSkillsPackInstallItem[]
+}
+
 /** 从其他工作区导入的 Skill 来源元数据 */
 export interface SkillImportSource {
   sourceWorkspaceSlug: string
@@ -2021,6 +2071,10 @@ export const AGENT_IPC_CHANNELS = {
   DELETE_SKILL: 'agent:delete-skill',
   /** 切换工作区 Skill 启用/禁用 */
   TOGGLE_SKILL: 'agent:toggle-skill',
+  /** 获取随应用分发的 PM 工作流包状态 */
+  GET_PM_SKILLS_PACK: 'agent:get-pm-skills-pack',
+  /** 将 PM 工作流包安装或更新到工作区，不覆盖同名自建技能 */
+  INSTALL_PM_SKILLS_PACK: 'agent:install-pm-skills-pack',
   /** 获取其他工作区的 Skill 列表 */
   GET_OTHER_WORKSPACE_SKILLS: 'agent:get-other-workspace-skills',
   /** 获取默认 Skills 的 slug 列表（来自 ~/.proma/default-skills/） */
