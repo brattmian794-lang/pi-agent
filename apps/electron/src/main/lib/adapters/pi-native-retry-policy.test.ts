@@ -195,6 +195,50 @@ describe('确定性错误的重试停止（#41 / #6 / #9）', () => {
   })
 })
 
+/**
+ * 停止清单必须与 UI 侧的 `classifyUpstreamError` 保持一致：
+ * UI 已告知用户「不可重试」的类别，SDK 不得在背后重放到 14 次上限。
+ */
+describe('上游拒绝类别（#1–#10）全部停止 native retry', () => {
+  const UPSTREAM_CASES: Array<{ category: string; message: string }> = [
+    { category: 'group_access_denied', message: '403: 当前 API Key 无权访问分组「default」' },
+    { category: 'group_disabled', message: '403: 分组已停用' },
+    { category: 'model_rejected_request', message: '400: the request could not be processed by the model' },
+    { category: 'content_filtered', message: '400: {"error":{"code":"content_filter"}}' },
+    { category: 'unpaired_tool_calls', message: '400: tool_calls must be followed by tool messages' },
+    { category: 'upstream_invalid_request', message: '400: {"error":{"type":"invalid_request_error"}}' },
+    { category: 'upstream_rejected_unknown', message: '500: Upstream rejected the request' },
+  ]
+
+  for (const { category, message } of UPSTREAM_CASES) {
+    it(`${category}：停止重试并与 classifyUpstreamError 类别一致`, () => {
+      const stop = classifyDeterministicRetryStop(message)
+
+      expect(stop?.errorCategory).toBe(category)
+      // 与 UI 侧判定保持同一类别来源，避免两份清单漂移。
+      expect(stop?.errorCategory).toBe(classifyUpstreamError(message) ?? undefined)
+      expect(stop?.label.length).toBeGreaterThan(0)
+    })
+  }
+
+  it('思考签名不兼容：UI 侧可重试，不得被更宽的类别误吞', () => {
+    expect(classifyDeterministicRetryStop('Invalid signature in thinking block')).toBeUndefined()
+  })
+
+  it('流截断（#40）：由独立控制器治理，这里不得中止', () => {
+    expect(
+      classifyDeterministicRetryStop('OpenAI Responses stream ended before a terminal response event'),
+    ).toBeUndefined()
+  })
+
+  it('判定顺序：model_not_found 不得抢占更具体的上游拒绝类别', () => {
+    // 同时命中 model_no_channel 与 model_not_found 时，必须落在更具体的 model_no_channel。
+    const stop = classifyDeterministicRetryStop('503: 分组 default 下模型 gemini-4-argon 无可用渠道 (model_not_found)')
+
+    expect(stop?.errorCategory).toBe('model_no_channel')
+  })
+})
+
 /** 构造 Pi transcript 里的 assistant 工具调用消息。 */
 function assistantToolCall(toolCallId: string, toolName = 'Read') {
   return { role: 'assistant', content: [{ type: 'toolCall', id: toolCallId, name: toolName, arguments: {} }] }

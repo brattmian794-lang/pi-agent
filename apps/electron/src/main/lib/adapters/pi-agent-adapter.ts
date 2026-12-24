@@ -1869,7 +1869,7 @@ function createWslBashOperations(runtimeEnv: AgentRuntimeEnv): BashOperations {
 export type SupervisedShellOutcome = 'completed' | 'timeout' | 'aborted'
 
 export interface SupervisedShellOptions {
-  resolveShellConfig: () => { shell: string; args: string[]; commandTransport?: 'argv' | 'stdin' }
+  resolveShellConfig: () => { shell: string; args: string[]; commandTransport?: 'argv' | 'stdin' | 'env' }
   runtimeEnv?: AgentRuntimeEnv
 }
 
@@ -1888,6 +1888,10 @@ export function createSupervisedShellOperations(options: SupervisedShellOptions)
     exec(command, cwd, options2) {
       return new Promise((resolve, reject) => {
         const shellConfig = options.resolveShellConfig()
+        if (shellConfig.commandTransport === 'stdin' || shellConfig.commandTransport === 'env') {
+          reject(new Error(`受管 Shell 只支持 argv 传参，当前传输为 ${shellConfig.commandTransport}`))
+          return
+        }
         const mergedEnv = mergeRuntimeEnv(process.env, options2.env)
         const monitor = createShellRunMonitor(command)
         const marker = `PROMA_SHELL_PID_${randomUUID().replace(/-/g, '')}`
@@ -2972,6 +2976,41 @@ export class PiAgentAdapter implements AgentProviderAdapter {
     void this.backgroundService?.stopAllForSession(sessionId).catch((error: unknown) => {
       console.warn('[pi-adapter] 停止会话后台命令失败', sessionId, error)
     })
+  }
+
+  /**
+   * 模型停滞时的同步收束：返回必须落盘的终态消息，调用方不得依赖事件队列。
+   *
+   * 编排层在停滞超时后会立刻 `iterator.return()`，队列里后补的消息会被丢弃；因此这里
+   * 用一次性收集器替换 eventQueue，同步收齐「已执行」与「已请求未执行」两批 tool_result 后
+   * 直接返回。与 #40 的 settleStreamTruncationFailure 同构，区别是不补 result——
+   * 停滞时没有可信的终态用量，编排层会合成可读错误。
+   */
+  abortForStall(sessionId: string): SDKMessage[] {
+    const active = this.activeSessions.get(sessionId)
+    if (!active) return []
+    const terminalMessages: SDKMessage[] = []
+    const originalQueue = active.eventQueue
+    // 收束期间只需要 push 能力；settleInFlightToolCalls / settleUnexecutedToolCalls 也只依赖 push。
+    active.eventQueue = { push: (value: SDKMessage) => { terminalMessages.push(value) } } as AsyncQueue<SDKMessage>
+    try {
+      active.abortRequested = true
+      settleInFlightToolCalls(active, 'aborted')
+      const lastAssistant = [...(active.session?.agent.state.messages ?? [])]
+        .reverse()
+        .find((message): message is AssistantMessage => isAssistantPiMessage(message))
+      if (lastAssistant) settleUnexecutedToolCalls(active, lastAssistant)
+    } finally {
+      active.eventQueue = originalQueue
+    }
+    rejectPendingInterruptPrompts(active, createAbortError())
+    if (!active.session) rejectActiveReady(active, createAbortError())
+    active.session?.abortCompaction()
+    active.session?.abort().catch(() => {})
+    void this.backgroundService?.stopAllForSession(sessionId).catch((error: unknown) => {
+      console.warn('[pi-adapter] 停止会话后台命令失败', sessionId, error)
+    })
+    return terminalMessages
   }
 
 

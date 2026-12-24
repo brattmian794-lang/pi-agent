@@ -8,6 +8,7 @@ import {
   convertResultMessage,
   stampPersistedTimestamps,
 } from './adapters/pi-message-adapter'
+import { buildMentionedToolsPrompt, isPmWorkflowSkillSlug } from './pm-workflow-skill'
 
 /**
  * #44 落盘端契约：persistSDKMessages 不得用整轮/整批时间冒充原始事件时间。
@@ -97,5 +98,62 @@ describe('#44 落盘端时间戳保真（agent-orchestrator 契约）', () => {
     expect(asRecord(stamped[0])._createdAt).toBe(TIMESTAMP_BASE + 5)
     // 绝不把落盘时刻伪装成 pi-event。
     expect(asRecord(stamped[0])._createdAtSource).toBe('persist-time')
+  })
+})
+
+describe('PM 工作流 skill 只注入正文（mentioned_tools）', () => {
+  test('Given 只有 pm-wf-* skill When 构造新会话或排队消息的工具块 Then 不出现 mentioned_tools、调用指令或虚构工具名', () => {
+    const prompt = buildMentionedToolsPrompt(['pm-wf-write-prd'], undefined, 'notes')
+
+    expect(prompt).toBe('')
+    expect(prompt).not.toContain('mentioned_tools')
+    expect(prompt).not.toContain('请立即调用此 Skill')
+    expect(prompt).not.toContain('proma-workspace-')
+  })
+
+  test('Given 混合普通 skill 与 pm-wf-* When 构造工具块 Then 只把普通 skill 写成可调用工具', () => {
+    const prompt = buildMentionedToolsPrompt(['pm-wf-write-prd', 'brainstorming'], undefined, 'notes')
+
+    expect(prompt).toContain('<mentioned_tools>')
+    expect(prompt).toContain('- Skill: proma-workspace-notes:brainstorming（请立即调用此 Skill）')
+    expect(prompt).not.toContain('pm-wf-write-prd')
+    expect(prompt).not.toContain('proma-workspace-notes:pm-wf-')
+  })
+
+  test('Given 只有 pm-wf-* 但带 MCP When 构造工具块 Then 保留 MCP 指令且不把工作流写成工具', () => {
+    const prompt = buildMentionedToolsPrompt(['pm-wf-plan-okrs'], ['gitlab'], 'notes')
+
+    expect(prompt).toContain('- MCP 服务器: gitlab（请使用此 MCP 服务器的工具来完成任务）')
+    expect(prompt).not.toContain('pm-wf-plan-okrs')
+    expect(prompt).not.toContain('proma-workspace-notes:pm-wf-')
+  })
+
+  test('Given 非法或近似 slug When 判断是否为 PM 工作流 Then 只有完整 pm-wf 名称被排除', () => {
+    expect(isPmWorkflowSkillSlug('pm-wf-write-prd')).toBe(true)
+    expect(isPmWorkflowSkillSlug('pm-wf-a1')).toBe(true)
+    expect(isPmWorkflowSkillSlug('pm-wf-')).toBe(false)
+    expect(isPmWorkflowSkillSlug('pm-wf-Write-PRD')).toBe(false)
+    expect(isPmWorkflowSkillSlug('not-pm-wf-write-prd')).toBe(false)
+    expect(isPmWorkflowSkillSlug('brainstorming')).toBe(false)
+  })
+
+  test('Given 新会话与排队消息两条路径 When 检查源码 Then 都走同一过滤器且 skillMentions 仍传给正文注入', () => {
+    const sendIndex = ORCHESTRATOR_SOURCE.indexOf('async sendMessage(')
+    const queueIndex = ORCHESTRATOR_SOURCE.indexOf('async queueMessage(')
+    expect(sendIndex).toBeGreaterThan(-1)
+    expect(queueIndex).toBeGreaterThan(sendIndex)
+
+    const sendPath = ORCHESTRATOR_SOURCE.slice(sendIndex, queueIndex)
+    const queuePath = ORCHESTRATOR_SOURCE.slice(queueIndex)
+    for (const path of [sendPath, queuePath]) {
+      expect(path).toContain('buildMentionedToolsPrompt(mentionedSkills, mentionedMcpServers, workspaceSlug)')
+      expect(path).toContain('skillMentions: mentionedSkills')
+      expect(path).not.toContain('请立即调用此 Skill')
+      expect(path).not.toContain('proma-workspace-${workspaceSlug}:${slug}')
+    }
+
+    // 持久化仍使用原始用户文本，不把内部 skill 名写回用户消息。
+    expect(sendPath).toContain('rawUserMessage ?? userMessage')
+    expect(queuePath).toContain('content: [{ type: \'text\', text: rawText ?? text }]')
   })
 })

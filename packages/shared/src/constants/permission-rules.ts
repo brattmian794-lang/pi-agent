@@ -113,6 +113,47 @@ export function isSafeBashCommand(command: string): boolean {
  * 判断命令是否为危险命令
  */
 export function isDangerousCommand(command: string): boolean {
-  const trimmed = command.trim().toLowerCase()
-  return DANGEROUS_COMMANDS.some((dc) => trimmed.startsWith(dc.toLowerCase()))
+  const normalized = command.trim().toLowerCase()
+  const firstWord = normalized.split(/\s+/, 1)[0] ?? ''
+  return DANGEROUS_COMMANDS.some((dc) => {
+    const danger = dc.toLowerCase()
+    if (danger.includes(' ')) return normalized === danger || normalized.startsWith(`${danger} `)
+    return firstWord === danger
+  })
+}
+
+/**
+ * PowerShell 辅助分类。
+ *
+ * 这不是安全边界：别名、编码、动态调用、模块与执行策略都可以绕过字符串匹配。
+ * 分类只用于提示危险等级和计划模式的辅助拒绝；真正的授权仍由权限模式决定。
+ */
+export type PowerShellCommandClass = 'read-only-hint' | 'mutating-hint' | 'unclassified'
+
+const POWERSHELL_READ_ONLY_HINTS = new Set([
+  'get-childitem', 'get-content', 'get-item', 'get-location', 'get-command', 'get-help',
+  'get-process', 'get-date', 'get-culture', 'get-module', 'measure-object',
+  'resolve-path', 'select-string', 'test-path',
+])
+
+const POWERSHELL_MUTATING_HINTS = new Set([
+  'remove-item', 'move-item', 'copy-item', 'rename-item', 'new-item', 'set-content',
+  'add-content', 'clear-content', 'set-item', 'set-location', 'start-process',
+  'stop-process', 'invoke-expression', 'invoke-webrequest', 'invoke-restmethod',
+  'set-executionpolicy',
+])
+
+export function classifyPowerShellCommand(command: string): PowerShellCommandClass {
+  const trimmed = command.trim()
+  if (!trimmed || /[;`|<>]/.test(trimmed) || /&&|\|\|/.test(trimmed) || /\$\(/.test(trimmed)) {
+    return 'unclassified'
+  }
+  const [commandName] = trimmed.split(/\s+/, 1)
+  const normalizedName = commandName?.toLowerCase()
+  if (!normalizedName) return 'unclassified'
+  if (POWERSHELL_READ_ONLY_HINTS.has(normalizedName)) return 'read-only-hint'
+  if (POWERSHELL_MUTATING_HINTS.has(normalizedName)) return 'mutating-hint'
+  if (/^(git|bun|npm|pnpm|yarn)\s/.test(trimmed) && isSafeBashCommand(trimmed)) return 'read-only-hint'
+  if (isDangerousCommand(trimmed)) return 'mutating-hint'
+  return 'unclassified'
 }

@@ -1,6 +1,6 @@
 {
   "name": "proma",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "pi-agent，本地优先的开源 AI 桌面 Agent",
   "type": "module",
   "private": true,
@@ -37,13 +37,13 @@
     "jotai-family": "^1.1.0"
   },
   "overrides": {
-    "@earendil-works/pi-agent-core": "1.4.0",
-    "@earendil-works/pi-ai": "1.4.0",
-    "@earendil-works/pi-coding-agent": "1.4.0",
-    "@earendil-works/pi-tui": "1.4.0"
+    "@earendil-works/pi-agent-core": "1.11.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0"
   },
   "patchedDependencies": {
     "node-pty@1.1.0": "patches/node-pty@1.1.0.patch",
-    "@earendil-works/pi-ai@1.4.0": "patches/@earendil-works%2Fpi-ai@1.4.0.patch"
+    "@earendil-works/pi-ai@1.11.0": "patches/@earendil-works%2Fpi-ai@1.11.0.patch"
   }
 }

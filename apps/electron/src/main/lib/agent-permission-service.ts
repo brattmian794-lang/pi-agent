@@ -22,6 +22,7 @@ import {
   isSafeBashCommand,
   isDangerousCommand,
   hasDangerousStructure,
+  classifyPowerShellCommand,
 } from '@proma/shared'
 
 /** SDK PermissionBehavior */
@@ -249,8 +250,7 @@ export class AgentPermissionService {
     // 安全工具白名单
     if (SAFE_TOOLS.includes(toolName)) return true
 
-    // Bash 工具：检查命令是否匹配安全模式。PowerShell 尚无等价的命令
-    // 分类器，因此全部经用户确认，不能按只读命令自动放行。
+    // Bash 按安全模式自动放行。PowerShell 分类只是辅助提示，不在这里自动放行。
     if (toolName === 'Bash') {
       const command = typeof input.command === 'string' ? input.command : ''
       return isSafeBashCommand(command)
@@ -266,8 +266,7 @@ export class AgentPermissionService {
     const whitelist = this.sessionWhitelists.get(sessionId)
     if (!whitelist) return false
 
-    // PowerShell 尚未实现命令级白名单和危险命令分类，绝不能把某次
-    // 批准扩展为整个工具的会话授权。
+    // PowerShell 分类不是安全边界，不能把一次批准扩展为整个工具的会话授权。
     if (toolName === 'PowerShell') return false
 
     // 非 Bash 工具：检查工具名是否在白名单中
@@ -290,7 +289,7 @@ export class AgentPermissionService {
     const whitelist = this.getOrCreateWhitelist(sessionId)
 
     if (toolName !== 'Bash') {
-      // 防御性兜底：即使调用方错误请求“始终允许”，PowerShell 也不得进入工具级白名单。
+      // 防御性兜底：即使调用方错误请求“始终允许”，PowerShell 也不得进入工具级白名单。分类器不能替代逐次授权。
       if (toolName !== 'PowerShell') whitelist.allowedTools.add(toolName)
     } else {
       const command = typeof input.command === 'string' ? input.command : ''
@@ -357,7 +356,7 @@ export class AgentPermissionService {
       sdkDisplayName: options.displayName,
       sdkTitle: options.title,
       sdkDescription: options.description,
-      // PowerShell 目前没有 Bash 等价的命令级白名单和危险分类；每次都要求明确批准。
+      // PowerShell 分类只辅助展示危险等级，不能把一次批准变成会话白名单。
       ...(toolName === 'PowerShell' ? { allowAlways: false } : {}),
     }
   }
@@ -420,8 +419,13 @@ export class AgentPermissionService {
    * 评估操作的危险等级
    */
   private assessDangerLevel(toolName: string, input: Record<string, unknown>): DangerLevel {
-    if (toolName === 'Bash') {
+    if (toolName === 'Bash' || toolName === 'PowerShell') {
       const command = typeof input.command === 'string' ? input.command : ''
+      if (toolName === 'PowerShell') {
+        const classification = classifyPowerShellCommand(command)
+        if (classification === 'mutating-hint' || classification === 'unclassified') return 'dangerous'
+        return 'normal'
+      }
       if (isDangerousCommand(command)) return 'dangerous'
       if (hasDangerousStructure(command)) return 'normal'
       return 'normal'

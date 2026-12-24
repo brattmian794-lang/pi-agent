@@ -1,8 +1,10 @@
 import type { RetryAttempt } from '@proma/shared'
+import { isThinkingSignatureError } from '@proma/shared'
+import { isPiStreamTruncationError } from '../agent-error-utils'
+import type { UpstreamErrorCategory } from '../error-patterns'
 import {
-  INSUFFICIENT_BALANCE_PATTERN,
-  MODEL_NO_CHANNEL_PATTERN,
   MODEL_NOT_FOUND_PATTERN,
+  classifyUpstreamError,
   extractRequestIdFromText,
   isGatewayBackendUnavailableError,
   isRequestConversionFailedError,
@@ -153,14 +155,42 @@ export interface PiDeterministicRetryStop {
 }
 
 /**
+ * 上游拒绝类别（#1–#10）对应的停止文案。
+ *
+ * 与 `agent-error-utils.ts` 的错误卡片标题保持同一语义；这里只用于「已停止自动重试」的原因文案，
+ * 因此不必逐字复用卡片标题。
+ */
+const UPSTREAM_STOP_LABELS: Record<UpstreamErrorCategory, string> = {
+  insufficient_balance: '账户余额不足',
+  group_access_denied: '无权访问该分组',
+  group_disabled: 'API Key 所属分组已停用',
+  model_no_channel: '当前分组没有可用渠道',
+  model_rejected_request: '模型未能处理该请求',
+  content_filtered: '内容被安全策略拦截',
+  unpaired_tool_calls: '工具调用缺少配对响应',
+  upstream_invalid_request: '请求被上游判为无效',
+  upstream_rejected_unknown: '上游拒绝了请求',
+}
+
+/**
  * 判定某条上游错误是否属于「重试不会改变结果」的确定性失败。
  *
- * 判定顺序与 `mapAgentErrorToTypedError` 的类别优先级一致，避免同一段文本命中多个类别时漂移。
+ * 判定顺序与 `mapAgentErrorToTypedError` 的类别优先级一致，避免同一段文本命中多个类别时漂移：
+ * 思考签名 → #40 流截断 → #39 网关后端 → #41 请求转换失败 → `classifyUpstreamError` → `model_not_found` 兜底。
+ *
+ * 判定清单直接复用 `classifyUpstreamError`，不再各自维护一份：此前这里只覆盖 4 类，
+ * 而 UI 侧已按 9 类告知用户「不可重试」，导致 SDK 仍在背后重放到 14 次上限（约 9 分钟）。
  */
 export function classifyDeterministicRetryStop(
   errorMessage: string | undefined,
 ): PiDeterministicRetryStop | undefined {
   if (!errorMessage) return undefined
+  // 思考签名不兼容：UI 侧 canRetry=true（编排层会清除 resume 指针后回退重跑），
+  // 若不先排除，会被 content_filtered 等更宽的类别误吞。
+  if (isThinkingSignatureError(errorMessage)) return undefined
+  // #40 流截断由 createPiStreamTruncationController 独立治理（按部分输出/工具副作用决定能否重试），
+  // 这里不得插手，否则两个控制器会同时中止同一条重试链。
+  if (isPiStreamTruncationError(errorMessage)) return undefined
   // #39：网关后端基础设施故障是瞬时错误，保留有上限的指数退避重试。
   if (isGatewayBackendUnavailableError(errorMessage)) return undefined
 
@@ -170,14 +200,16 @@ export function classifyDeterministicRetryStop(
   if (isRequestConversionFailedError(errorMessage)) {
     return { ...withRequestId, errorCategory: 'agent_provider_not_supported', label: '上游请求转换未实现' }
   }
-  if (MODEL_NO_CHANNEL_PATTERN.test(errorMessage)) {
-    return { ...withRequestId, errorCategory: 'model_no_channel', label: '当前分组没有可用渠道' }
+
+  const upstreamCategory = classifyUpstreamError(errorMessage)
+  if (upstreamCategory) {
+    return { ...withRequestId, errorCategory: upstreamCategory, label: UPSTREAM_STOP_LABELS[upstreamCategory] }
   }
+
+  // model_not_found 在 mapAgentErrorToTypedError 中走 classifyUpstreamError 之后的 errorMap 兜底，
+  // 因此必须放在最后一步，避免抢占更具体的上游拒绝类别。
   if (MODEL_NOT_FOUND_PATTERN.test(errorMessage)) {
     return { ...withRequestId, errorCategory: 'invalid_model', label: '模型不可用' }
-  }
-  if (INSUFFICIENT_BALANCE_PATTERN.test(errorMessage)) {
-    return { ...withRequestId, errorCategory: 'insufficient_balance', label: '账户余额不足' }
   }
   return undefined
 }

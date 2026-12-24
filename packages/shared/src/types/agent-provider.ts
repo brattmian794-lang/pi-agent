@@ -58,6 +58,14 @@ export interface AgentProviderAdapter {
   /** 中止指定会话的执行；支持实现返回 Promise 以便删除路径等待已发出的终止请求。 */
   abort(sessionId: string): void | Promise<void>
   /**
+   * 模型停滞时的同步收束（可选，仅 Pi adapter 实现）：中止 runtime 并返回必须落盘的终态消息。
+   *
+   * 与 abort() 的区别：abort() 只补「已开始执行」的工具调用，且补写的消息走事件队列——
+   * 调用方随后 iterator.return() 就会丢弃它们。停滞收束必须同时补齐「已请求未执行」的那批，
+   * 否则下一轮 resume 会因未配对 tool_calls 被 transformContext 拦下。
+   */
+  abortForStall?(sessionId: string): SDKMessage[]
+  /**
    * 软中断当前 turn，但保留活跃 Query/Channel 以便继续注入下一条用户消息。
    * 与 abort() 的区别：不杀子进程，允许立即续跑新消息。
    */

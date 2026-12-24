@@ -1137,6 +1137,12 @@ export interface PmSkillsPackWorkflow {
   domain: string
   description: string
   argumentHint?: string
+  /** 面向用户的按钮名，例如「写需求说明」 */
+  label: string
+  /** 面向用户的一句话说明 */
+  summary: string
+  /** 面向用户的输入框标签 */
+  inputLabel: string
   /** 活跃或停用目录中存在由本包管理的版本 */
   installed: boolean
   /** 由本包管理且内容与当前随应用分发的版本不同 */
@@ -1842,7 +1848,11 @@ export const PROMA_PERMISSION_MODES = ['bypassPermissions', 'plan'] as const
 
 export type PromaPermissionMode = typeof PROMA_PERMISSION_MODES[number]
 
-export const PROMA_DEFAULT_PERMISSION_MODE: PromaPermissionMode = 'bypassPermissions'
+/**
+ * 交互新会话默认计划模式。自动化、飞书与协作子会话不使用此默认值，
+ * 必须显式传入 bypassPermissions。
+ */
+export const PROMA_DEFAULT_PERMISSION_MODE: PromaPermissionMode = 'plan'
 
 export interface PromaPermissionModeConfig {
   /** 对应 Claude Agent SDK 的 permissionMode */
@@ -1872,10 +1882,20 @@ export function isPromaPermissionMode(mode: string): mode is PromaPermissionMode
   return (PROMA_PERMISSION_MODES as readonly string[]).includes(mode)
 }
 
-/** 规范化权限模式：历史 auto 或其它非法值统一回到默认完全自动模式 */
+/**
+ * 规范化权限模式：历史 auto 或其它非法值统一迁到完全自动。
+ * 不使用交互默认值，避免把已有无人值守会话改成计划模式。
+ */
 export function migratePermissionMode(mode: string): PromaPermissionMode {
   if (isPromaPermissionMode(mode)) return mode
-  return PROMA_DEFAULT_PERMISSION_MODE
+  return 'bypassPermissions'
+}
+
+export function resolveInitialPermissionMode(input: {
+  override?: PromaPermissionMode
+  persisted?: PromaPermissionMode
+}): PromaPermissionMode {
+  return input.override ?? input.persisted ?? PROMA_DEFAULT_PERMISSION_MODE
 }
 
 /** 危险等级 */

@@ -23,6 +23,7 @@ import { app } from 'electron'
 import type { AgentSendInput, AgentMessage, AgentGenerateTitleInput, AgentProviderAdapter, AgentSessionMeta, AgentActiveSessionSnapshot, CodexOAuthCredentials, GithubCopilotOAuthCredentials, XaiOAuthCredentials, TypedError, SDKMessage, SDKAssistantMessage, AgentStreamPayload, AgentAssistantDeltaPayload, RewindSessionResult, SkillActivation } from '@proma/shared'
 import {
   PROMA_DEFAULT_PERMISSION_MODE,
+  resolveInitialPermissionMode,
   PROMA_PERMISSION_MODE_CONFIG,
   THINKING_SIGNATURE_ERROR_CODE,
   THINKING_SIGNATURE_ERROR_MESSAGE,
@@ -42,6 +43,15 @@ import { getMainRepoRoot } from './git-diff-service'
 import { getPiAssistantErrorDetails, hasPiAssistantTextContent, stampPersistedTimestamps, stripPiAssistantError } from './adapters/pi-message-adapter'
 import { friendlyErrorMessage, isPromptTooLongError, isThinkingSignatureError, mapAgentErrorToTypedError } from './agent-error-utils'
 import { getActiveRunRejectionMessage, shouldPersistInitialUserMessage } from './agent-send-message-policy'
+import {
+  STALL_ERROR_CODE,
+  STALL_ERROR_TITLE,
+  collectToolCallTransition,
+  describeStall,
+  resolveStallPhase,
+  resolveStallTimeoutMs,
+} from './agent-stall-watchdog'
+import type { StallPhase } from './agent-stall-watchdog'
 import { isSessionNotFoundError } from './error-patterns'
 import { AgentEventBus } from './agent-event-bus'
 import { isStaleActiveQueueError } from './agent-queue-routing'
@@ -65,6 +75,7 @@ import { buildReferencedPlanningPrompt } from './planning-reference-context'
 import { permissionService } from './agent-permission-service'
 import type { PermissionResult, CanUseToolOptions } from './agent-permission-service'
 import { resolvePlanningDeletionPermission } from './planning-permission-policy'
+import { classifyPowerShellCommand } from '@proma/shared'
 import { askUserService } from './agent-ask-user-service'
 import { exitPlanService, type ExitPlanPermissionResult } from './agent-exit-plan-service'
 import { validateToolInput } from './agent-tool-input-validator'
@@ -85,6 +96,7 @@ import { browserController } from './browser-controller'
 import { lazyExternalBrowserRun, resolveBrowserRoute, type ExternalBrowserRun } from './agent-external-browser'
 import { egoLiteSetup } from './ego-lite-setup-service'
 import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-access'
+import { buildMentionedToolsPrompt } from './pm-workflow-skill'
 
 // ===== 类型定义 =====
 
@@ -117,6 +129,7 @@ type RecoverableAgentQueryOptions = {
 // ===== 工具函数 =====
 
 const EMPTY_RESPONSE_RESULT_SUBTYPE = 'empty_response'
+const STALL_RESULT_SUBTYPE = 'model_stalled'
 
 function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -643,6 +656,31 @@ export class AgentOrchestrator {
     return errorContent
   }
 
+  /** 停滞看门狗触发后的终态错误：必须给出可读原因与「重试/换模型」动作，不能让会话静默卡死。 */
+  private persistStallError(sessionId: string, phase: StallPhase, elapsedMs: number): string {
+    const errorContent = describeStall(phase, elapsedMs)
+    const errorSDKMsg: SDKMessage = {
+      type: 'assistant',
+      message: {
+        content: [{ type: 'text', text: errorContent }],
+      },
+      parent_tool_use_id: null,
+      uuid: randomUUID(),
+      error: { message: errorContent, errorType: STALL_ERROR_CODE },
+      _createdAt: Date.now(),
+      _errorCode: STALL_ERROR_CODE,
+      _errorTitle: STALL_ERROR_TITLE,
+      _errorCanRetry: true,
+      _errorActions: [
+        { key: 'r', label: '重试', action: 'retry' },
+        { key: 'm', label: '重新选择模型', action: 'select_model' },
+      ],
+    } as unknown as SDKMessage
+    appendSDKMessages(sessionId, [errorSDKMsg])
+    console.warn(`[Agent 编排] 模型响应停滞: sessionId=${sessionId}, phase=${phase}, idleMs=${elapsedMs}`)
+    return errorContent
+  }
+
   /**
    * 发送消息并流式推送事件
    *
@@ -1103,18 +1141,11 @@ export class AgentOrchestrator {
         console.log(`[Agent 编排] 注入 referenced_sessions: ${mentionedSessionIds?.length ?? 0} sessions`)
       }
       if (mentionedSkills?.length || mentionedMcpServers?.length) {
-        const toolLines: string[] = ['用户在消息中明确引用了以下工具，请在本次回复中主动调用：']
-        for (const slug of mentionedSkills ?? []) {
-          const qualifiedName = workspaceSlug
-            ? `proma-workspace-${workspaceSlug}:${slug}`
-            : slug
-          toolLines.push(`- Skill: ${qualifiedName}（请立即调用此 Skill）`)
+        const mentionedTools = buildMentionedToolsPrompt(mentionedSkills, mentionedMcpServers, workspaceSlug)
+        if (mentionedTools) {
+          enrichedMessage = `${mentionedTools}\n\n${enrichedMessage}`
+          console.log(`[Agent 编排] 注入 mentioned_tools: ${mentionedSkills?.length ?? 0} skills, ${mentionedMcpServers?.length ?? 0} MCP`)
         }
-        for (const name of mentionedMcpServers ?? []) {
-          toolLines.push(`- MCP 服务器: ${name}（请使用此 MCP 服务器的工具来完成任务）`)
-        }
-        enrichedMessage = `<mentioned_tools>\n${toolLines.join('\n')}\n</mentioned_tools>\n\n${enrichedMessage}`
-        console.log(`[Agent 编排] 注入 mentioned_tools: ${mentionedSkills?.length ?? 0} skills, ${mentionedMcpServers?.length ?? 0} MCP`)
       }
       const referencedPlanningBlock = buildReferencedPlanningPrompt(
         productivityTools.todosEnabled ? mentionedTodoIds : undefined,
@@ -1142,9 +1173,11 @@ export class AgentOrchestrator {
       }
 
       // 12. 读取应用设置并确定权限模式
-      // 权限模式只属于当前 session；新会话默认完全自动模式。
-      const initialPermissionMode: PromaPermissionMode = permissionModeOverride
-        ?? PROMA_DEFAULT_PERMISSION_MODE
+      // 权限模式只属于当前 session；交互新会话默认计划模式。
+      const initialPermissionMode: PromaPermissionMode = resolveInitialPermissionMode({
+        override: permissionModeOverride,
+        persisted: sessionMeta?.permissionMode,
+      })
       // 注册到 Map，支持运行中动态切换
       this.sessionPermissionModes.set(sessionId, initialPermissionMode)
       console.log(`[Agent 编排] 权限模式: ${initialPermissionMode}${permissionModeOverride ? '（外部覆盖）' : ''}`)
@@ -1226,27 +1259,6 @@ export class AgentOrchestrator {
         // 脚本执行（具有潜在副作用，如 node script.js / python main.py）
         if (/\b(node|python[23]?|ruby|perl|php)\s+[^-]/.test(command)) return false
         return true
-      }
-
-      /**
-       * 判断 PowerShell 命令是否可在计划模式只读执行。
-       * 为避免管道、重定向与别名隐含副作用，仅允许显式的只读 cmdlet，或沿用
-       * Bash 策略验证的 Git / JavaScript 工具链探索命令。
-       */
-      const isPowerShellCommandReadOnly = (command: string): boolean => {
-        const trimmed = command.trim()
-        if (!trimmed || /[;`|<>]/.test(trimmed) || /&&|\|\|/.test(trimmed)) return false
-
-        const [commandName] = trimmed.split(/\s+/, 1)
-        const normalizedName = commandName?.toLowerCase()
-        const readOnlyCmdlets = new Set([
-          'get-childitem', 'get-content', 'get-item', 'get-location', 'get-command', 'get-help',
-          'get-process', 'get-date', 'get-culture', 'get-module', 'measure-object',
-          'resolve-path', 'select-string', 'test-path',
-        ])
-        if (normalizedName && readOnlyCmdlets.has(normalizedName)) return true
-
-        return /^(git|bun|npm|pnpm|yarn)\s/.test(trimmed) && isBashCommandReadOnly(trimmed)
       }
 
       // Plan 模式下允许的只读工具（不包含 Write/Edit/Bash 等写操作）
@@ -1415,15 +1427,16 @@ export class AgentOrchestrator {
           })
         }
 
-        // Pi 的原生 PowerShell 尚未具备 Proma Bash 等价的命令级安全分类和白名单。
-        // 在需确认的权限模式中，每条命令都必须显示并单次确认；bypassPermissions
-        // 则遵从其既有语义，允许用户显式跳过所有工具确认。
+        // 分类不是安全边界。计划模式不因只读提示自动放行：变更提示拒绝，只读与未分类都逐次确认。
         if (toolName === 'PowerShell' && currentMode !== 'bypassPermissions') {
           if (currentMode === 'plan') {
             const command = typeof input.command === 'string' ? input.command : ''
-            return isPowerShellCommandReadOnly(command)
-              ? { behavior: 'allow' as const, updatedInput: input }
-              : { behavior: 'deny' as const, message: '计划模式下只允许只读 PowerShell 探索命令，请在计划审批通过后再执行写操作' }
+            if (classifyPowerShellCommand(command) === 'mutating-hint') {
+              return { behavior: 'deny' as const, message: '计划模式下只允许只读 PowerShell 探索命令，请在计划审批通过后再执行写操作' }
+            }
+            return permissionService.requestSingleApproval(sessionId, toolName, input, options, (request) => {
+              this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'permission_request', request } })
+            })
           }
           return permissionService.requestSingleApproval(sessionId, toolName, input, options, (request) => {
             this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'permission_request', request } })
@@ -1462,9 +1475,11 @@ export class AgentOrchestrator {
                 ? { behavior: 'allow' as const, updatedInput: input }
                 : { behavior: 'deny' as const, message: '计划模式下只能查询任务/日程，不能修改本地规划数据，请在计划审批通过后再执行' }
             }
-            // 其他 MCP 工具维持既有策略：计划模式下允许调研用 MCP。
+            // 非内置 MCP 不再直接放行。只读确认仍由用户逐次批准；内置 planning 已在上方单独处理。
             if (toolName.startsWith('mcp__')) {
-              return { behavior: 'allow' as const, updatedInput: input }
+              return permissionService.requestSingleApproval(sessionId, toolName, input, options, (request) => {
+                this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'permission_request', request } })
+              })
             }
             if (DEFERRED_OR_PROACTIVE_TOOLS.has(toolName)) {
               return { behavior: 'deny' as const, message: '计划模式下不允许启动后台、定时、通知或脚本执行能力，请在计划审批通过后再执行' }
@@ -1598,6 +1613,8 @@ export class AgentOrchestrator {
       }
       const piCustomTools = [...piBuiltinTools, ...piMcpTools, ...(extensions.piCustomTools ?? [])]
       let githubCopilotCredentialsSnapshot = githubCopilotOAuthCredentials
+      // 看门狗需要知道 Pi native retry 是否正在退避；retry 期间 SDK 自身可能合法地静默数十秒。
+      let stallRetryActive = false
       const queryOptions: PiAgentQueryOptions = {
         sessionId,
         prompt: finalPrompt,
@@ -1683,6 +1700,8 @@ export class AgentOrchestrator {
         onContextWindow: handleContextWindow,
         retryRunStartedAt: streamStartedAt,
         onRetry: (retry) => {
+          // best-effort：前几次 retry 不透出给 UI，这里只能在可见事件上更新退避标记。
+          stallRetryActive = retry.status === 'starting' || retry.status === 'attempt'
           this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'retry', ...retry } })
         },
       }
@@ -1726,6 +1745,14 @@ export class AgentOrchestrator {
         // 回退会清除 queryOptions.resumeSessionId；新建 Pi artifact 不应再触发 prompt replay。
         const wasResuming = !!queryOptions.resumeSessionId
         let shouldRetryFromError = false
+        // 声明在 try 之外，catch 路径（异常抛出）也必须清理停滞定时器。
+        let stallTimer: ReturnType<typeof setTimeout> | null = null
+        const clearStallTimer = (): void => {
+          if (stallTimer) {
+            clearTimeout(stallTimer)
+            stallTimer = null
+          }
+        }
 
         try {
           // 获取异步迭代器（手动 .next() 以支持 Promise.race 中断）
@@ -1747,6 +1774,26 @@ export class AgentOrchestrator {
           let drainTimeoutPromise: Promise<'drain_timeout'> | null = null
           const RESULT_DRAIN_TIMEOUT_MS = 2_000
           let visibleRunMessageCount = 0
+          // 停滞看门狗：任何阶段长时间没有任何事件都强制收束为终态错误，
+          // 否则首字节未到达 / 流中静默时事件循环会无限期挂起，用户只能看到「点了没反应」。
+          let sawAnyEvent = false
+          let lastEventAt = Date.now()
+          let stalled: { phase: StallPhase; elapsedMs: number } | null = null
+          const inFlightToolCallIds = new Set<string>()
+          const armStallTimer = (phase: StallPhase): void => {
+            clearStallTimer()
+            const timeoutMs = resolveStallTimeoutMs(phase)
+            stallTimer = setTimeout(() => {
+              stallTimedOutPhase = phase
+              stallTimeoutResolve?.()
+            }, timeoutMs)
+          }
+          let stallTimedOutPhase: StallPhase | null = null
+          let stallTimeoutResolve: (() => void) | null = null
+          const stallTimeoutPromise = new Promise<'stall_timeout'>((resolve) => {
+            stallTimeoutResolve = () => resolve('stall_timeout')
+          })
+          armStallTimer('awaiting_first_byte')
 
           while (true) {
             if (!pendingNext) {
@@ -1759,8 +1806,33 @@ export class AgentOrchestrator {
             if (drainTimeoutPromise) {
               racePromises.push(drainTimeoutPromise.then(() => ({ kind: 'drain_timeout' as const, result: null })))
             }
+            racePromises.push(stallTimeoutPromise.then(() => ({ kind: 'stall_timeout' as const, result: null })))
 
             const raceResult = await Promise.race(racePromises)
+
+            if (raceResult.kind === 'stall_timeout') {
+              // 强制收束：先让 adapter 同步补齐两批工具终态并中止 runtime，再按终止处理。
+              const stallPhase = stallTimedOutPhase ?? 'streaming'
+              const stalledForMs = Date.now() - lastEventAt
+              console.warn(
+                `[Agent 编排] 停滞超时: sessionId=${sessionId}, phase=${stallPhase}, idleMs=${stalledForMs}`,
+              )
+              pendingNext?.catch(() => {})
+              pendingNext = null
+              stalled = { phase: stallPhase, elapsedMs: stalledForMs }
+              // 必须先收束再 return：abortForStall 依赖 adapter 仍持有 active session，
+              // 才能为「已执行」与「已请求未执行」两批工具调用补写终态 tool_result；
+              // return 之后 active 已被清理。补写的消息必须在这里取回并落盘，
+              // 否则下一轮 resume 会因未配对 tool_calls 被 transformContext 拦下。
+              const stallTerminalMessages = this.adapter.abortForStall?.(sessionId) ?? []
+              if (stallTerminalMessages.length > 0) {
+                for (const message of stallTerminalMessages) accumulatedMessages.push(message)
+              }
+              try {
+                await queryIterator.return?.(undefined as never).catch(() => {})
+              } catch { /* 忽略 */ }
+              break
+            }
 
             if (raceResult.kind === 'drain_timeout') {
               // 安全网：channel.close() 后 SDK 仍未在超时内关闭 iterator，强制退出
@@ -1775,6 +1847,17 @@ export class AgentOrchestrator {
             if (!iterResult || iterResult.done) break
 
             pendingNext = null
+            // 每条事件都是一次进展：刷新空闲计时，并按工具执行状态重新选择超时档位。
+            sawAnyEvent = true
+            lastEventAt = Date.now()
+            const toolTransition = collectToolCallTransition(iterResult.value)
+            for (const id of toolTransition.started) inFlightToolCallIds.add(id)
+            for (const id of toolTransition.finished) inFlightToolCallIds.delete(id)
+            armStallTimer(resolveStallPhase({
+              sawAnyEvent,
+              inFlightToolCallCount: inFlightToolCallIds.size,
+              retryActive: stallRetryActive,
+            }))
             let msg = iterResult.value
             if (isAssistantDeltaSDKMessage(msg)) {
               this.eventBus.emit(sessionId, {
@@ -2067,12 +2150,28 @@ export class AgentOrchestrator {
             }
           }
 
+          clearStallTimer()
+
           // 需要恢复时，前一次 adapter iterator 尚未自然结束。显式 return 才会
           // 执行 PiUtilityAdapter 的 finally，释放旧 runtime 与 pending query；否则
           // 同一 session 会残留多个运行时，后续 stop 只能取消其中一个。
           if (shouldRetryFromError) {
             await queryIterator.return?.(undefined as never).catch(() => {})
             continue
+          }
+
+          // 停滞收束：adapter 已 abort 并补写 in-flight 工具终态，这里只负责给出可读终态。
+          if (stalled) {
+            this.persistSDKMessages(sessionId, accumulatedMessages, Date.now() - queryStartedAt)
+            accumulatedMessages.length = 0
+            this.persistStallError(sessionId, stalled.phase, stalled.elapsedMs)
+            const errorContent = describeStall(stalled.phase, stalled.elapsedMs)
+            failRun(errorContent, getAgentSessionMessages(sessionId), {
+              startedAt: streamStartedAt,
+              resultSubtype: STALL_RESULT_SUBTYPE,
+              resultErrors: [errorContent],
+            })
+            return
           }
 
           const wasStoppedByUser = this.consumeStoppedByUser(sessionId, runGeneration)
@@ -2108,6 +2207,7 @@ export class AgentOrchestrator {
           return
 
         } catch (error) {
+          clearStallTimer()
           // 同一 session 的新 run 可能已在旧 run 的迟到错误之前开始；只要
           // 本代际不再拥有 active slot，就只能收束自己，不能向新 run 泄漏终态。
           if (isAgentSessionDeleting(sessionId) || this.activeSessions.get(sessionId) !== runGeneration) {
@@ -2451,17 +2551,10 @@ export class AgentOrchestrator {
       enrichedText = `${referencedSessionsBlock}\n\n${enrichedText}`
     }
     if (mentionedSkills?.length || mentionedMcpServers?.length) {
-      const toolLines: string[] = ['用户在消息中明确引用了以下工具，请在本次回复中主动调用：']
-      for (const slug of mentionedSkills ?? []) {
-        const qualifiedName = workspaceSlug
-          ? `proma-workspace-${workspaceSlug}:${slug}`
-          : slug
-        toolLines.push(`- Skill: ${qualifiedName}（请立即调用此 Skill）`)
+      const mentionedTools = buildMentionedToolsPrompt(mentionedSkills, mentionedMcpServers, workspaceSlug)
+      if (mentionedTools) {
+        enrichedText = `${mentionedTools}\n\n${enrichedText}`
       }
-      for (const name of mentionedMcpServers ?? []) {
-        toolLines.push(`- MCP 服务器: ${name}（请使用此 MCP 服务器的工具来完成任务）`)
-      }
-      enrichedText = `<mentioned_tools>\n${toolLines.join('\n')}\n</mentioned_tools>\n\n${enrichedText}`
     }
     // Planning read tools are Pi-native. Do not direct Claude sessions to unavailable tools.
     const referencedPlanningBlock = buildReferencedPlanningPrompt(

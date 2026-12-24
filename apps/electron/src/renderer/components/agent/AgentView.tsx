@@ -22,6 +22,7 @@ import { AgentMessages, type AgentHistoryQuoteNavigationRequest } from './AgentM
 import { AgentHeader } from './AgentHeader'
 import { AgentMessageQueue } from './AgentMessageQueue'
 import { SkillMentionNamesProvider } from './SkillMentionNamesProvider'
+import { PmWorkflowPanel } from './PmWorkflowPanel'
 import { ContextUsageBadge } from './ContextUsageBadge'
 import { PermissionBanner } from './PermissionBanner'
 import { PermissionModeSelector } from './PermissionModeSelector'
@@ -118,6 +119,7 @@ import {
   getExplorationSidePanelTab,
 } from '@/atoms/agent-atoms'
 import { settingsOpenAtom } from '@/atoms/settings-tab'
+import { activeViewAtom, agentSkillsTabAtom } from '@/atoms/active-view'
 import { longTextPasteAsAttachmentEnabledAtom } from '@/atoms/ui-preferences'
 import { channelsAtom, modelSelectorOpenAtom } from '@/atoms/chat-atoms'
 import { todoPlanningGroupsAtom } from '@/atoms/planning-atoms'
@@ -912,6 +914,9 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   // 获取工作区共享文件目录路径（@ 引用时需要搜索）
   const currentWorkspace = workspaces.find((workspace) => workspace.id === currentWorkspaceId)
   const workspaceSlug = currentWorkspace?.slug ?? null
+  const setActiveView = useSetAtom(activeViewAtom)
+  const setAgentSkillsTab = useSetAtom(agentSkillsTabAtom)
+  const workflowSkillRef = React.useRef<string | null>(null)
   const projectRootPath = currentWorkspace?.projectRootPath ?? null
   React.useEffect(() => {
     let disposed = false
@@ -2200,6 +2205,11 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     // 2. 构建最终消息
     const finalMessage = fileReferences + expandAgentHistoryQuoteMentions(effectiveText)
     const mentions = parseQueuedMessageMentions(effectiveText)
+    const workflowSkill = workflowSkillRef.current
+    workflowSkillRef.current = null
+    if (workflowSkill && !mentions.mentionedSkills.includes(workflowSkill)) {
+      mentions.mentionedSkills.push(workflowSkill)
+    }
     // Agent 侧使用解码后的 SDK 文本（@file 路径还原为真实路径，Agent 可读取）；
     // 历史 quote marker 仅在此刻展开为精确上下文，草稿本身始终保持可编辑 chip。
     const sdkMessage = fileReferences + expandAgentHistoryQuoteMentions(mentions.cleanedText)
@@ -2285,6 +2295,11 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       })
     })
   }, [createBaseAdditionalDirectories, preparePendingFilesForSend, restoreQueuedAttachmentsToPending, sessionId, agentChannelId, agentModelId, agentChannelProvider, currentWorkspaceId, streaming, backgroundWaiting, suggestion, hasAvailableModel, store, consumeQuotedSelection, setStreamingStates, setAgentStreamErrors, setPromptSuggestions, setInputContent, setLiveMessagesMap, setDraftSessionIds, setAgentSessions, permissionMode, messagesLoaded, setQueuedMessages, setQuotedSelectionMap, sendPlainTextAgentMessage, isLegacyTranscript, isStopping])
+
+  const sendPmWorkflow = React.useCallback((message: string, skillSlug: string): void => {
+    workflowSkillRef.current = skillSlug
+    void handleSend(message)
+  }, [handleSend])
 
   /** 停止生成。异常流未发出终态时，允许再次下发幂等的 abort 请求。 */
   const handleStop = React.useCallback((): void => {
@@ -2825,6 +2840,20 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     }] : []),
     { key: 'permission-mode', node: <PermissionModeSelector sessionId={sessionId} /> },
     {
+      key: 'pm-workflow',
+      node: (
+        <PmWorkflowPanel
+          workspaceSlug={workspaceSlug}
+          disabled={isComposerDisabled}
+          onSend={sendPmWorkflow}
+          onOpenSkills={() => {
+            setAgentSkillsTab('skills')
+            setActiveView('agent-skills')
+          }}
+        />
+      ),
+    },
+    {
       key: 'thinking',
       node: (
         <AgentThinkingPopover
@@ -2895,6 +2924,11 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     handleAttachContent,
     handleCompact,
     agentVoiceInputId,
+    workspaceSlug,
+    isComposerDisabled,
+    sendPmWorkflow,
+    setAgentSkillsTab,
+    setActiveView,
   ])
 
   const stopControl = (
