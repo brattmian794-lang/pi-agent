@@ -11,8 +11,19 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { inputToolbarButtonClass } from '@/components/ai-elements/input-toolbar-styles'
 import { cn } from '@/lib/utils'
-import { DOMAIN_LABELS, groupByDomain } from '@/components/agent-skills/PmSkillsPackDialog'
+import { groupByDomain } from '@/components/agent-skills/PmSkillsPackDialog'
 import type { PmSkillsPackWorkflow } from '@proma/shared'
+
+const DOMAIN_LABELS: Record<string, string> = {
+  'pm-data-analytics': '数据分析',
+  'pm-execution': '产品执行',
+  'pm-go-to-market': '上市策略',
+  'pm-market-research': '市场与用户研究',
+  'pm-marketing-growth': '营销与增长',
+  'pm-product-discovery': '产品发现',
+  'pm-product-strategy': '产品战略',
+  'pm-toolkit': '通用工具',
+}
 import {
   buildPmWorkflowTopicPlaceholder,
   buildPmWorkflowUserMessage,
