@@ -109,8 +109,8 @@ jobs:
         working-directory: apps/electron
 
   build-mac-x64:
-    name: build (macos-15-intel, mac, x64, --x64)
-    runs-on: macos-15-intel
+    name: build (macos-15, mac, x64, --x64)
+    runs-on: macos-15
 
     steps:
       - name: 检出代码
