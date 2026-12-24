@@ -1,0 +1,26 @@
+/**
+ * 会话工作流面板的纯逻辑：过滤可发送项、生成用户可见消息。
+ * slug 只进入 mentionedSkills，不出现在用户看到的文本里。
+ */
+
+import type { PmSkillsPackWorkflow } from '@proma/shared'
+
+/** 已安装且启用的工作流才能从会话面板发送 */
+export function selectEnabledPmWorkflows(workflows: readonly PmSkillsPackWorkflow[]): PmSkillsPackWorkflow[] {
+  return workflows.filter((workflow) => workflow.installed && workflow.enabled === true)
+}
+
+/** 用户可见消息：中文工作流名 + 主题，不含 slug */
+export function buildPmWorkflowUserMessage(label: string, topic: string): string {
+  return `用工作流「${label.trim()}」处理：${topic.trim()}`
+}
+
+/** 去掉尖括号英文占位，转成中文提示；没有可用内容时用输入标签 */
+export function buildPmWorkflowTopicPlaceholder(argumentHint: string | undefined, inputLabel: string): string {
+  const hint = (argumentHint ?? '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!hint) return `填写${inputLabel.trim()}`
+  return hint
+}
