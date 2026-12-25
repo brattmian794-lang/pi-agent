@@ -16,6 +16,9 @@
       "domain": "pm-data-analytics",
       "description": "Perform cohort analysis on user data — retention curves, feature adoption, and engagement trends",
       "argumentHint": "<data file or description of what to analyze>",
+      "label": "看留存分群",
+      "summary": "按用户加入时间分组，看留下了多少人、用了哪些功能。",
+      "inputLabel": "要分析的数据或说明",
       "sourceSha256": "9797b6a9a2d2708b2a3165ad007a566c983a119a11508f25be1716e2afb2af44",
       "dependencies": [
         "cohort-analysis"
@@ -28,6 +31,9 @@
       "domain": "pm-data-analytics",
       "description": "Analyze A/B test results — statistical significance, sample size validation, and ship/extend/stop recommendations",
       "argumentHint": "<test results as data, screenshot, or description>",
+      "label": "看实验结果",
+      "summary": "判断实验是否有效、样本够不够，并给出上线、延长或停止的建议。",
+      "inputLabel": "实验结果或说明",
       "sourceSha256": "a0c02034874a7eaa516b7b54dc26c29492c6a3314672bf220679dba05c4aaf01",
       "dependencies": [
         "ab-test-analysis"
@@ -40,6 +46,9 @@
       "domain": "pm-data-analytics",
       "description": "Generate SQL queries from natural language — supports BigQuery, PostgreSQL, MySQL, and more",
       "argumentHint": "<what you want to know, in plain English>",
+      "label": "写数据查询",
+      "summary": "把你想问的问题写成可运行的数据查询语句。",
+      "inputLabel": "你想查什么",
       "sourceSha256": "60d98be6fc9eb6a46c0dd45c19ef33c5ab4aeab25d1f3a4eb2658e59cb8965dc",
       "dependencies": [
         "sql-queries"
@@ -52,6 +61,9 @@
       "domain": "pm-execution",
       "description": "Generate realistic dummy datasets for testing — CSV, JSON, SQL inserts, or Python scripts",
       "argumentHint": "<description of the data you need>",
+      "label": "造测试数据",
+      "summary": "按你的描述生成看起来真实的测试数据。",
+      "inputLabel": "需要什么样的数据",
       "sourceSha256": "2a8a9d9f0e636d41d88fbb074b4de9e4136628289b8197c2e0441baf6597f8a6",
       "dependencies": [
         "dummy-dataset"
@@ -64,6 +76,9 @@
       "domain": "pm-execution",
       "description": "Summarize a meeting transcript into structured notes with decisions, action items, and follow-ups",
       "argumentHint": "<transcript or meeting notes>",
+      "label": "整理会议纪要",
+      "summary": "把会议记录整理成决定、待办和后续跟进。",
+      "inputLabel": "会议记录或逐字稿",
       "sourceSha256": "9e0f2ef6a438d7207c12c729ca4ff79d8dd85d9a33d96a04ecee6fe1dbdb3241",
       "dependencies": [
         "summarize-meeting"
@@ -76,6 +91,9 @@
       "domain": "pm-execution",
       "description": "Brainstorm team-level OKRs aligned with company objectives — qualitative objectives with measurable key results",
       "argumentHint": "<team, product area, or company objective>",
+      "label": "定团队目标",
+      "summary": "写出和公司方向对齐的目标，以及可以衡量的结果。",
+      "inputLabel": "团队、产品方向或公司目标",
       "sourceSha256": "f588cc207de8939faa53028e52b264365ec08f3dcece896dfab5049abc199bb9",
       "dependencies": [
         "brainstorm-okrs"
@@ -88,6 +106,9 @@
       "domain": "pm-execution",
       "description": "Run a pre-mortem risk analysis on a PRD, launch plan, or feature — identify what could go wrong before it does",
       "argumentHint": "<PRD, plan, or feature description>",
+      "label": "提前找风险",
+      "summary": "假设方案已经失败，提前找出可能出问题的地方。",
+      "inputLabel": "需求、计划或功能说明",
       "sourceSha256": "974dd683463c0fd9f86573f0232c6bc324325574e384da2fc2d7eeaf3c86c404",
       "dependencies": [
         "pre-mortem"
@@ -100,6 +121,9 @@
       "domain": "pm-execution",
       "description": "Red-team a PRD, roadmap, or strategy — attack its load-bearing assumptions and return the cheapest test for each before you commit",
       "argumentHint": "<PRD, roadmap, strategy, or the current doc>",
+      "label": "挑方案漏洞",
+      "summary": "找出方案里最关键的假设，并给出最省事的验证办法。",
+      "inputLabel": "需求、路线图或策略",
       "sourceSha256": "b6964aa7027ebfd40bba9340735ebbf85d00780d00b90c29d4b4bd6a6082d7f7",
       "dependencies": [
         "strategy-red-team"
@@ -112,6 +136,9 @@
       "domain": "pm-execution",
       "description": "Sprint lifecycle — plan a sprint, run a retrospective, or generate release notes",
       "argumentHint": "[plan|retro|release-notes] <context>",
+      "label": "安排迭代",
+      "summary": "帮你排这一轮要做什么、复盘上一轮，或写发布说明。",
+      "inputLabel": "计划、复盘或发布说明，以及背景",
       "sourceSha256": "783a6a73c3037b909aa00356d9e3fea9c6d276aa98ddd7713eedc9d9a5678006",
       "dependencies": [
         "release-notes",
@@ -126,6 +153,9 @@
       "domain": "pm-execution",
       "description": "Map stakeholders on a Power × Interest grid and create a tailored communication plan",
       "argumentHint": "<project, initiative, or launch>",
+      "label": "梳理相关人",
+      "summary": "按影响力和关心程度列出相关人，并写好怎么沟通。",
+      "inputLabel": "项目、举措或发布",
       "sourceSha256": "e294ee703571ade53d18820313c92539574b0112df0222fea9db7c5311bfd7aa",
       "dependencies": [
         "stakeholder-map"
@@ -138,6 +168,9 @@
       "domain": "pm-execution",
       "description": "Generate comprehensive test scenarios from user stories or feature specs — happy paths, edge cases, and error handling",
       "argumentHint": "<user stories, feature spec, or description>",
+      "label": "列测试场景",
+      "summary": "从功能说明里列出正常流程、边界情况和出错时怎么处理。",
+      "inputLabel": "用户故事、功能说明或描述",
       "sourceSha256": "9f91a58140543a3bfe44b1b81d6b353c77abc38153577645a15eeb336ae2362e",
       "dependencies": [
         "test-scenarios"
@@ -150,6 +183,9 @@
       "domain": "pm-execution",
       "description": "Convert a feature-based roadmap into an outcome-focused roadmap that communicates strategic intent",
       "argumentHint": "<roadmap as text, file, or list of planned features>",
+      "label": "改写成目标路线",
+      "summary": "把功能清单改成说明「要达成什么结果」的路线图。",
+      "inputLabel": "现有路线图或计划功能",
       "sourceSha256": "4dc637d3337cb45b9ae9218334ffee77d2731083c0c59f2749feff3da179591c",
       "dependencies": [
         "outcome-roadmap"
@@ -162,6 +198,9 @@
       "domain": "pm-execution",
       "description": "Create a lean Product Requirements Document from a feature idea or problem statement, with a fuller spec on request",
       "argumentHint": "<feature or problem statement>",
+      "label": "写需求说明",
+      "summary": "把一个想法或问题写成简明的产品需求说明。",
+      "inputLabel": "功能想法或要解决的问题",
       "sourceSha256": "c85ce5c40b73f79a557177f42c69fdc0d8938f9a951475a1bdbef73beba81951",
       "dependencies": [
         "create-prd"
@@ -174,6 +213,9 @@
       "domain": "pm-execution",
       "description": "Break a feature into backlog items — user stories, job stories, or WWA format with acceptance criteria",
       "argumentHint": "[user|job|wwa] <feature description or PRD>",
+      "label": "拆用户故事",
+      "summary": "把一个功能拆成可以排进待办的故事，并写清怎样算做完。",
+      "inputLabel": "故事写法、功能说明或需求",
       "sourceSha256": "9d74165561d627d461f504cbf677fa976b19ef221ee25c12454050161938e2dc",
       "dependencies": [
         "job-stories",
@@ -188,6 +230,9 @@
       "domain": "pm-go-to-market",
       "description": "Create a sales-ready competitive battlecard — positioning, feature comparison, objection handling, and win strategies",
       "argumentHint": "<your product> vs <competitor>",
+      "label": "做竞品对照卡",
+      "summary": "整理和竞品的差异、常见质疑，以及销售时怎么说。",
+      "inputLabel": "你的产品和对比的竞品",
       "sourceSha256": "5af497ba2027b403c33571eea786879f130e0cf5b5dd5b7d49c1d8ecb05c056d",
       "dependencies": [
         "competitive-battlecard"
@@ -200,6 +245,9 @@
       "domain": "pm-go-to-market",
       "description": "Design sustainable growth mechanisms — growth loops and GTM motions for product-led and sales-led strategies",
       "argumentHint": "<product or growth challenge>",
+      "label": "设计增长办法",
+      "summary": "找出能持续带来新用户或复购的增长方式和获客路径。",
+      "inputLabel": "产品或增长难题",
       "sourceSha256": "1af062a68c372cbb3d1018cf24ba98dccaa37e95185e060bcc7729bf94f3a663",
       "dependencies": [
         "growth-loops",
@@ -213,6 +261,9 @@
       "domain": "pm-go-to-market",
       "description": "Create a full go-to-market strategy — beachhead segment, ICP, messaging, channels, and launch plan",
       "argumentHint": "<product or feature to launch>",
+      "label": "做上市计划",
+      "summary": "定下先服务谁、怎么说、走哪些渠道，并排出上市步骤。",
+      "inputLabel": "要上市的产品或功能",
       "sourceSha256": "92d0fdb7c0c71ae75a5461b44173fe69130cadaa021478a85bcd3b8e6e09180e",
       "dependencies": [
         "beachhead-segment",
@@ -227,6 +278,9 @@
       "domain": "pm-market-research",
       "description": "Analyze user feedback at scale — sentiment analysis, theme extraction, and segment-level insights",
       "argumentHint": "<feedback data as CSV, text, or file>",
+      "label": "归纳用户反馈",
+      "summary": "从大量反馈里找出情绪、反复出现的主题，以及不同人群的差别。",
+      "inputLabel": "用户反馈内容",
       "sourceSha256": "0aacecf06fca80a44fa0a39c1371eb4b9c07f9cef11d5de4593ed4ad6ea73d60",
       "dependencies": [
         "sentiment-analysis"
@@ -239,6 +293,9 @@
       "domain": "pm-market-research",
       "description": "Analyze the competitive landscape — identify competitors, compare strengths and weaknesses, find differentiation opportunities",
       "argumentHint": "<your product or market>",
+      "label": "看竞争格局",
+      "summary": "找出主要竞品的强弱，并标出你可以差异化的地方。",
+      "inputLabel": "你的产品或所在市场",
       "sourceSha256": "e121c10559afcd419ec328fb26038e0b7244a52efc747248b497a5a9e2e1331e",
       "dependencies": [
         "competitor-analysis"
@@ -251,6 +308,9 @@
       "domain": "pm-market-research",
       "description": "Comprehensive user research — build personas, segment users, and map the customer journey from research data",
       "argumentHint": "<research data, survey results, or product description>",
+      "label": "整理用户研究",
+      "summary": "根据调研材料写出典型用户、人群划分和使用过程。",
+      "inputLabel": "调研材料、问卷结果或产品说明",
       "sourceSha256": "bf5d9fbf1eec2c25ca50efa1a97ee47af017f75a012758c49ad4d4f05451b5a4",
       "dependencies": [
         "customer-journey-map",
@@ -266,6 +326,9 @@
       "domain": "pm-marketing-growth",
       "description": "Brainstorm marketing ideas, positioning, value prop statements, and product names — creative marketing toolkit",
       "argumentHint": "<product or marketing challenge>",
+      "label": "想营销说法",
+      "summary": "一起想推广点子、产品定位、价值说法和可选的产品名。",
+      "inputLabel": "产品或营销难题",
       "sourceSha256": "0b4d5cd313e142ef923b4580f294224a50d258440186102b31c8c3224255bea6",
       "dependencies": [
         "marketing-ideas",
@@ -281,6 +344,9 @@
       "domain": "pm-marketing-growth",
       "description": "Define your North Star Metric and supporting input metrics — classify the business game and validate against best practices",
       "argumentHint": "<product or business>",
+      "label": "定北极星指标",
+      "summary": "选出最能代表产品价值的核心指标，以及支撑它的过程指标。",
+      "inputLabel": "产品或业务",
       "sourceSha256": "d87780949b647a5696c0b028033bfb95142c0f8b37c323fb7df28da810bb67ac",
       "dependencies": [
         "north-star-metric"
@@ -293,6 +359,9 @@
       "domain": "pm-product-discovery",
       "description": "Brainstorm product ideas or experiments from PM, Designer, and Engineer perspectives — for existing or new products",
       "argumentHint": "[ideas|experiments] [existing|new] <product or feature description>",
+      "label": "头脑风暴",
+      "summary": "从产品、设计和工程三个角度看想法或可做的实验。",
+      "inputLabel": "想点子还是做实验，以及产品说明",
       "sourceSha256": "83e279a1f92c505779d1f8acd8f91f7b0e788062b0abc7d0114aa17f2a89e770",
       "dependencies": [
         "brainstorm-experiments-existing",
@@ -312,6 +381,9 @@
       "domain": "pm-product-discovery",
       "description": "Run a full product discovery cycle — from ideation through assumption mapping to experiment design",
       "argumentHint": "<product or feature idea>",
+      "label": "做产品探索",
+      "summary": "从想法出发，找出关键假设，并设计怎么验证。",
+      "inputLabel": "产品或功能想法",
       "sourceSha256": "2a21be983e417fab9b2ccebfca8f5fdd82bee6b57a2389ddcbe4fa102d4ffbf1",
       "dependencies": [
         "brainstorm-experiments-existing",
@@ -331,6 +403,9 @@
       "domain": "pm-product-discovery",
       "description": "Prepare a customer interview script or summarize an interview transcript into structured insights",
       "argumentHint": "[prep|summarize] <topic or transcript>",
+      "label": "做用户访谈",
+      "summary": "准备访谈提纲，或把访谈记录整理成可用的发现。",
+      "inputLabel": "准备提纲或整理记录，以及主题",
       "sourceSha256": "6c17ebf6963cfad82fc22c10d14b7906242432ee64e9282e727b1f3a3abc33e3",
       "dependencies": [
         "interview-script",
@@ -344,6 +419,9 @@
       "domain": "pm-product-discovery",
       "description": "Design a product metrics dashboard with North Star metric, input metrics, health metrics, and alert thresholds",
       "argumentHint": "<product or feature area>",
+      "label": "搭指标看板",
+      "summary": "定下核心指标、过程指标、健康指标，以及什么时候该报警。",
+      "inputLabel": "产品或功能范围",
       "sourceSha256": "f6e6f4542842f02f20f40a35c9be4950cd158cc303380c591a4e3e9ba022fab6",
       "dependencies": [
         "metrics-dashboard"
@@ -356,6 +434,9 @@
       "domain": "pm-product-discovery",
       "description": "Analyze, categorize, and prioritize a batch of feature requests from customers or stakeholders",
       "argumentHint": "<feature requests as text, file, or paste>",
+      "label": "整理功能请求",
+      "summary": "把一批功能请求分类，并排出先做哪几件。",
+      "inputLabel": "功能请求内容",
       "sourceSha256": "cf37cd65e895e75f476eda23c113837d3c0c95c54f43f6ab1d3f4fb492156c0b",
       "dependencies": [
         "analyze-feature-requests",
@@ -370,6 +451,9 @@
       "domain": "pm-product-strategy",
       "description": "Explore business models using Lean Canvas, Business Model Canvas, Startup Canvas, or Value Proposition frameworks",
       "argumentHint": "[lean|full|startup|value-prop] <product or business>",
+      "label": "画商业模式",
+      "summary": "用一张画布说清客户、价值、渠道和怎么赚钱。",
+      "inputLabel": "画布类型、产品或业务",
       "sourceSha256": "9ca337862ea75231da36d4bec41c85d651a10067f77e5b4f5eb4d1c6c45300d8",
       "dependencies": [
         "business-model",
@@ -385,6 +469,9 @@
       "domain": "pm-product-strategy",
       "description": "Comprehensive macro environment analysis — SWOT, PESTLE, Porter's Five Forces, and Ansoff Matrix in one scan",
       "argumentHint": "<product, market, or industry>",
+      "label": "扫描市场环境",
+      "summary": "从内外环境和竞争力量，看这个市场现在处在什么位置。",
+      "inputLabel": "产品、市场或行业",
       "sourceSha256": "7ec9b01804b33292b5bd69aa91a3f2bbc8dbad499140ce77649af7a364029278",
       "dependencies": [
         "ansoff-matrix",
@@ -400,6 +487,9 @@
       "domain": "pm-product-strategy",
       "description": "Design a pricing strategy — models, competitive analysis, willingness-to-pay estimation, and pricing experiments",
       "argumentHint": "<product or pricing question>",
+      "label": "定价格方案",
+      "summary": "比较收费方式、竞品价格和用户愿意付多少，并设计试价办法。",
+      "inputLabel": "产品或定价问题",
       "sourceSha256": "f0a68cfb8ce4b4c9151fa89ba8e51c8743386363ec9115137e25ea3dc26bcea4",
       "dependencies": [
         "monetization-strategy",
@@ -413,6 +503,9 @@
       "domain": "pm-product-strategy",
       "description": "Create a comprehensive product strategy using the 9-section Strategy Canvas — from vision to defensibility",
       "argumentHint": "<product or company>",
+      "label": "写产品策略",
+      "summary": "从愿景写到护城河，整理出一份完整的产品策略。",
+      "inputLabel": "产品或公司",
       "sourceSha256": "46f38d52d574c72c69cc3e0d3614ecc95424d4826c5739aac62a696a04964675",
       "dependencies": [
         "product-strategy",
@@ -426,6 +519,9 @@
       "domain": "pm-product-strategy",
       "description": "Design a value proposition using the 6-part JTBD template — Who, Why, What before, How, What after, Alternatives",
       "argumentHint": "<product or feature>",
+      "label": "写价值主张",
+      "summary": "说清为谁、为什么、现在怎么做、你怎么帮、之后怎样、还有哪些替代。",
+      "inputLabel": "产品或功能",
       "sourceSha256": "84af12101c6536c07bb387f2edea3b613cb00175a85e25dd467bcf28dfb5cee3",
       "dependencies": [
         "value-proposition"
@@ -438,6 +534,9 @@
       "domain": "pm-toolkit",
       "description": "Draft a Non-Disclosure Agreement between two parties with jurisdiction-appropriate clauses",
       "argumentHint": "<parties and context>",
+      "label": "起草保密协议",
+      "summary": "按双方和适用地区，起草一份保密协议草稿。",
+      "inputLabel": "双方是谁以及背景",
       "sourceSha256": "bf3b3bf21ca1a2ad7c0eaf2ce98274b5c7480d2bf7ea6bdc147c22ab6a372ccd",
       "dependencies": [
         "draft-nda"
@@ -450,6 +549,9 @@
       "domain": "pm-toolkit",
       "description": "Draft a privacy policy covering data collection, usage, storage, and compliance requirements",
       "argumentHint": "<product and data handling context>",
+      "label": "写隐私说明",
+      "summary": "说明收集哪些信息、怎么用、存在哪里，以及要遵守什么。",
+      "inputLabel": "产品和数据处理情况",
       "sourceSha256": "f40d2011c8a28900a9ff5831eddccc0816cf031c7b3168acec17fc2db64b80e7",
       "dependencies": [
         "privacy-policy"
@@ -462,6 +564,9 @@
       "domain": "pm-toolkit",
       "description": "Check grammar, logic, and flow in any text — targeted fixes without rewriting",
       "argumentHint": "<text to check>",
+      "label": "检查文稿",
+      "summary": "检查语法、逻辑和读起来是否顺，只改有问题的地方。",
+      "inputLabel": "要检查的文字",
       "sourceSha256": "b990e5e419d144816e5a58ffa6d45b176418609f274c8403cb17828177543860",
       "dependencies": [
         "grammar-check"
@@ -474,6 +579,9 @@
       "domain": "pm-toolkit",
       "description": "Comprehensive PM resume review against 10 best practices — structure, impact metrics, keywords, and actionable feedback",
       "argumentHint": "<resume as text or file>",
+      "label": "看产品简历",
+      "summary": "按常见写法检查简历结构、成果数字和关键词，并给出可改的地方。",
+      "inputLabel": "简历内容",
       "sourceSha256": "fa7244e3a5118b5c68a6fe43eb9a1dedccba8703309193f15e0f2fa7504d731f",
       "dependencies": [
         "review-resume"
@@ -486,6 +594,9 @@
       "domain": "pm-toolkit",
       "description": "Tailor a PM resume to a specific job description — keyword alignment, experience reframing, and strategic optimization",
       "argumentHint": "<resume> + <job description>",
+      "label": "按职位改简历",
+      "summary": "对照一则职位说明，调整简历里的关键词和经历写法。",
+      "inputLabel": "简历和职位说明",
       "sourceSha256": "554d20d35842e06602126e2ed390e89a3cc377bf2da6bb38346120bb1640a604",
       "dependencies": [
         "review-resume"

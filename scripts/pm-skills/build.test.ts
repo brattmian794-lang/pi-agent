@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { adaptArguments, checkPack, compilePack, parseDocument, referencedSkills, writePack } from './build'
+import { WORKFLOW_CATALOG } from './catalog'
 
 const tempDirs: string[] = []
 function makeTemp(): string {
@@ -16,7 +17,17 @@ function put(root: string, rel: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, content, 'utf8')
 }
+
+const originalCatalog = [...WORKFLOW_CATALOG]
+afterEach(() => {
+  WORKFLOW_CATALOG.splice(0, WORKFLOW_CATALOG.length, ...originalCatalog)
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 function fixture(): string {
+  WORKFLOW_CATALOG.splice(0, WORKFLOW_CATALOG.length,
+    { slug: 'pm-wf-alpha', label: '甲流程', summary: '把甲流程跑完。', inputLabel: '甲流程主题' },
+    { slug: 'pm-wf-beta', label: '乙流程', summary: '把乙流程跑完。', inputLabel: '乙流程主题' },
+  )
   const root = makeTemp()
   put(root, 'LICENSE', 'MIT License\n\nTest fixture\n')
   put(root, 'pm-demo/commands/alpha.md', '---\ndescription: "Alpha: 主流程"\nargument-hint: "<topic>"\n---\n# Alpha\n\nApply the **skill-a** skill and `skill-b` skill for **$ARGUMENTS**.\n')
@@ -27,10 +38,6 @@ function fixture(): string {
   put(root, 'pm-ai-shipping/commands/moved.md', '---\ndescription: moved\n---\nMoved placeholder.\n')
   return root
 }
-
-afterEach(() => {
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
-})
 
 describe('PM 工作流编译', () => {
   test('参数占位符应改写为自然语言并避开双冠词与普通美元金额', () => {
@@ -51,6 +58,10 @@ describe('PM 工作流编译', () => {
     expect(first.manifest.skipped).toEqual([{ id: 'pm-ai-shipping/moved', domain: 'pm-ai-shipping', name: 'moved', reason: 'upstream-moved' }])
     const alpha = first.manifest.workflows[0]!
     expect(alpha.argumentHint).toBe('<topic>')
+    expect(alpha.label).toBe('甲流程')
+    expect(alpha.summary).toBe('把甲流程跑完。')
+    expect(alpha.inputLabel).toBe('甲流程主题')
+    expect(first.manifest.workflows[1]!.label).toBe('乙流程')
     expect(alpha.dependencies).toEqual(['skill-a', 'skill-b'])
     expect(first.manifest.workflows[1]!.dependencies).toEqual(['skill-c'])
     expect('argumentHint' in first.manifest.workflows[1]!).toBe(false)
@@ -107,13 +118,35 @@ describe('PM 工作流编译', () => {
     const noDescription = fixture()
     put(noDescription, 'pm-demo/commands/no-desc.md', '---\nname: no-desc\n---\nBody\n')
     expect(() => compilePack(noDescription)).toThrow('缺少 description')
+    const missingCopy = fixture()
+    const betaIndex = WORKFLOW_CATALOG.findIndex((item) => item.slug === 'pm-wf-beta')
+    WORKFLOW_CATALOG.splice(betaIndex, 1)
+    expect(() => compilePack(missingCopy)).toThrow('缺少展示文案: pm-wf-beta')
+    const blankCopy = fixture()
+    WORKFLOW_CATALOG[0] = { ...WORKFLOW_CATALOG[0]!, label: '   ' }
+    expect(() => compilePack(blankCopy)).toThrow('label 必须是非空中文')
+    const duplicateCopy = fixture()
+    WORKFLOW_CATALOG.push({ ...WORKFLOW_CATALOG[0]! })
+    expect(() => compilePack(duplicateCopy)).toThrow('展示文案 slug 重复: pm-wf-alpha')
+    const extraCopy = fixture()
+    WORKFLOW_CATALOG.push({ slug: 'pm-wf-extra', label: '多余', summary: '没有对应工作流。', inputLabel: '主题' })
+    expect(() => compilePack(extraCopy)).toThrow('展示文案没有对应工作流: pm-wf-extra')
     expect(() => parseDocument('no frontmatter', 'fixture')).toThrow('缺少 frontmatter')
     expect(() => parseDocument('---\ndescription: open', 'fixture')).toThrow('frontmatter 未闭合')
   })
 
   test('固定上游应产出 37 个有效工作流并排除 5 个迁移占位', () => {
     const pack = compilePack(join(import.meta.dir, 'upstream'))
+    expect(pack.manifest.schemaVersion).toBe(1)
     expect(pack.manifest.workflows).toHaveLength(37)
+    expect(pack.manifest.workflows.every((item) => (
+      /\p{Script=Han}/u.test(item.label) &&
+      /\p{Script=Han}/u.test(item.summary) &&
+      /\p{Script=Han}/u.test(item.inputLabel) &&
+      !item.label.includes('pm-wf-') &&
+      !item.summary.includes('pm-wf-') &&
+      !item.inputLabel.includes('pm-wf-')
+    ))).toBe(true)
     expect(pack.manifest.skipped).toHaveLength(5)
     expect(new Set(pack.manifest.workflows.map((item) => item.slug)).size).toBe(37)
     expect(pack.manifest.workflows.every((item) => item.dependencies.length > 0)).toBe(true)

@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
+import { WORKFLOW_CATALOG, type WorkflowCatalogCopy } from './catalog'
 
 export const PACK_ID = 'pm-skills'
 export const PACK_VERSION = '2.3.0'
@@ -30,6 +31,9 @@ export interface CompiledWorkflow {
   domain: string
   description: string
   argumentHint?: string
+  label: string
+  summary: string
+  inputLabel: string
   sourceSha256: string
   dependencies: string[]
 }
@@ -142,6 +146,21 @@ export function adaptArguments(text: string): string {
     .replace(/\$([A-Z][A-Z0-9_]*)\b/g, (_match, name: string) => namedInput(name))
 }
 
+const CJK = /\p{Script=Han}/u
+
+function catalogCopy(): Map<string, WorkflowCatalogCopy> {
+  const copies = new Map<string, WorkflowCatalogCopy>()
+  for (const item of WORKFLOW_CATALOG) {
+    if (copies.has(item.slug)) throw new Error(`展示文案 slug 重复: ${item.slug}`)
+    for (const key of ['label', 'summary', 'inputLabel'] as const) {
+      const value = item[key].trim()
+      if (!value || !CJK.test(value)) throw new Error(`展示文案 ${item.slug} 的 ${key} 必须是非空中文`)
+    }
+    copies.set(item.slug, item)
+  }
+  return copies
+}
+
 function loadSkills(upstreamDir: string): Map<string, ParsedDocument> {
   const skills = new Map<string, ParsedDocument>()
   for (const domain of sortedDirectories(upstreamDir).filter((name) => name.startsWith('pm-'))) {
@@ -187,6 +206,7 @@ export function compilePack(upstreamDir: string): CompiledPack {
   if (!existsSync(licensePath)) throw new Error('上游缺少 LICENSE')
   const license = normalizeText(readFileSync(licensePath, 'utf8')).trimEnd() + '\n'
   const skills = loadSkills(root)
+  const copies = catalogCopy()
   const knownNames = new Set(skills.keys())
   const workflows: CompiledWorkflow[] = []
   const skipped: SkippedCommand[] = []
@@ -256,14 +276,21 @@ export function compilePack(upstreamDir: string): CompiledPack {
       const embedded = renderSkillSections(dependencyNames, skills)
       const content = `${frontmatter}${introduction}${embedded ? `\n## 内嵌参考技能\n\n${embedded}` : ''}`
       files.set(`skills/${slug}/SKILL.md`, content)
+      const copy = copies.get(slug)
+      if (!copy) throw new Error(`缺少展示文案: ${slug}`)
+      copies.delete(slug)
       workflows.push({
         id, slug, name, domain, description,
         ...(argumentHint ? { argumentHint } : {}),
+        label: copy.label.trim(),
+        summary: copy.summary.trim(),
+        inputLabel: copy.inputLabel.trim(),
         sourceSha256: sha256(content),
         dependencies: dependencyNames,
       })
     }
   }
+  if (copies.size > 0) throw new Error(`展示文案没有对应工作流: ${[...copies.keys()].join(', ')}`)
   if (workflows.length === 0) throw new Error('上游未发现可编译的 commands')
   const manifest: PackManifest = {
     schemaVersion: 1,
