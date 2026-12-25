@@ -39,12 +39,22 @@ function updatePackedWorkflow(packDir: string, slug: string, suffix: string): st
   const workflow = manifest.workflows.find((item) => item.slug === slug)
   if (!workflow) throw new Error(`fixture missing workflow: ${slug}`)
   const skillPath = join(packDir, 'skills', slug, 'SKILL.md')
-  const content = `${readFileSync(skillPath, 'utf8')}${suffix}`
+  const content = `${readFileSync(skillPath, 'utf8').replace(/\r\n?/g, '\n')}${suffix}`
   writeFileSync(skillPath, content, 'utf8')
   workflow.sourceSha256 = createHash('sha256').update(content, 'utf8').digest('hex')
   manifest.version = '2.3.1'
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
   return content
+}
+
+function crlfPack(): string {
+  const packDir = copyPack()
+  for (const slug of readdirSync(join(packDir, 'skills'))) {
+    const skillPath = join(packDir, 'skills', slug, 'SKILL.md')
+    const lf = readFileSync(skillPath, 'utf8').replace(/\r\n?/g, '\n')
+    writeFileSync(skillPath, lf.replace(/\n/g, '\r\n'), 'utf8')
+  }
+  return packDir
 }
 
 function put(root: string, rel: string, content: string): void {
@@ -70,6 +80,16 @@ describe('PM 工作流包主进程安装器', () => {
     expect(info.installedCount).toBe(0)
     expect(info.updatableCount).toBe(0)
     expect(info.workflows).toHaveLength(37)
+    expect(info.workflows.every((item) => (
+      /\p{Script=Han}/u.test(item.label) &&
+      /\p{Script=Han}/u.test(item.summary) &&
+      /\p{Script=Han}/u.test(item.inputLabel)
+    ))).toBe(true)
+    expect(info.workflows.find((item) => item.slug === 'pm-wf-write-prd')).toMatchObject({
+      label: '写需求说明',
+      summary: '把一个想法或问题写成简明的产品需求说明。',
+      inputLabel: '功能想法或要解决的问题',
+    })
     expect(info.workflows.every((item) => !item.installed && !item.updateAvailable)).toBe(true)
     expect(existsSync(paths.activeDir)).toBe(false)
     expect(existsSync(paths.inactiveDir)).toBe(false)
@@ -145,6 +165,48 @@ describe('PM 工作流包主进程安装器', () => {
     expect(readFileSync(join(paths.inactiveDir, 'pm-wf-analyze-cohorts', 'SKILL.md'), 'utf8')).toBe('用户停用目录里的自建版本')
     expect(existsSync(join(paths.activeDir, 'pm-wf-sprint'))).toBe(false)
     expect(existsSync(join(paths.inactiveDir, 'pm-wf-sprint', '.pm-skills.json'))).toBe(true)
+  })
+
+  test('给定 CRLF 资源包，应加载并安装全部 37 个工作流且安装副本为 LF', async () => {
+    const paths = makePaths(crlfPack())
+    const info = getPmSkillsPackInfoFromPaths(paths)
+    expect(info.available).toBe(true)
+    expect(info.workflowCount).toBe(37)
+    expect(info.error).toBeUndefined()
+
+    const result = await installPmSkillsPackFromPaths(paths)
+    expect(result).toMatchObject({ installed: 37, updated: 0, skipped: 0, failed: 0 })
+    for (const slug of readdirSync(join(bundledPack, 'skills'))) {
+      const expected = readFileSync(join(bundledPack, 'skills', slug, 'SKILL.md'), 'utf8').replace(/\r\n?/g, '\n')
+      const installedPath = join(paths.activeDir, slug, 'SKILL.md')
+      const installed = readFileSync(installedPath, 'utf8')
+      expect(installed).toBe(expected)
+      expect(readFileSync(installedPath).includes(0x0d)).toBe(false)
+      const marker = JSON.parse(readFileSync(join(paths.activeDir, slug, '.pm-skills.json'), 'utf8')) as { sourceSha256: string }
+      expect(marker.sourceSha256).toBe(createHash('sha256').update(installed, 'utf8').digest('hex'))
+    }
+  })
+
+  test('给定 CRLF 安装副本只有换行不同，应视为当前版本且不覆盖', async () => {
+    const paths = makePaths()
+    await installPmSkillsPackFromPaths(paths)
+    const activePath = join(paths.activeDir, 'pm-wf-write-prd', 'SKILL.md')
+    const crlf = readFileSync(activePath, 'utf8').replace(/\n/g, '\r\n')
+    writeFileSync(activePath, crlf, 'utf8')
+
+    const info = getPmSkillsPackInfoFromPaths(paths)
+    expect(info.workflows.find((item) => item.slug === 'pm-wf-write-prd')).toMatchObject({
+      installed: true,
+      updateAvailable: false,
+    })
+    expect(info.workflows.find((item) => item.slug === 'pm-wf-write-prd')?.conflict).toBeUndefined()
+
+    const result = await installPmSkillsPackFromPaths(paths)
+    expect(result.items.find((item) => item.slug === 'pm-wf-write-prd')).toMatchObject({
+      status: 'skipped',
+      reason: '已安装当前版本',
+    })
+    expect(readFileSync(activePath, 'utf8')).toBe(crlf)
   })
 
   test('给定已安装副本被本地修改，应标记保留且重新安装不覆盖', async () => {
@@ -288,5 +350,20 @@ describe('PM 工作流包主进程安装器', () => {
     delete manifest.workflows[0]!.description
     writeFileSync(missingPath, JSON.stringify(manifest), 'utf8')
     expect(getPmSkillsPackInfoFromPaths(makePaths(noDescription)).error).toContain('description')
+
+    const noLabel = copyPack()
+    const noLabelPath = join(noLabel, 'manifest.json')
+    const noLabelManifest = JSON.parse(readFileSync(noLabelPath, 'utf8')) as { workflows: Array<Record<string, unknown>> }
+    delete noLabelManifest.workflows[0]!.label
+    writeFileSync(noLabelPath, JSON.stringify(noLabelManifest), 'utf8')
+    expect(getPmSkillsPackInfoFromPaths(makePaths(noLabel)).error).toContain('label')
+    await expect(installPmSkillsPackFromPaths(makePaths(noLabel))).rejects.toThrow('label')
+
+    const blankSummary = copyPack()
+    const blankPath = join(blankSummary, 'manifest.json')
+    const blankManifest = JSON.parse(readFileSync(blankPath, 'utf8')) as { workflows: Array<Record<string, unknown>> }
+    blankManifest.workflows[0]!.summary = 'English only'
+    writeFileSync(blankPath, JSON.stringify(blankManifest), 'utf8')
+    expect(getPmSkillsPackInfoFromPaths(makePaths(blankSummary)).error).toContain('summary')
   })
 })

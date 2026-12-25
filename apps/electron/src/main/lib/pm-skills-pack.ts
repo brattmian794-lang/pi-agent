@@ -30,6 +30,9 @@ interface PackedWorkflow {
   domain: string
   description: string
   argumentHint?: string
+  label: string
+  summary: string
+  inputLabel: string
   sourceSha256: string
   content: string
 }
@@ -80,6 +83,14 @@ function requireString(record: Record<string, unknown>, key: string, label: stri
   return value
 }
 
+const CJK = /\p{Script=Han}/u
+
+function requireChineseCopy(record: Record<string, unknown>, key: 'label' | 'summary' | 'inputLabel', slug: string): string {
+  const value = record[key]
+  if (typeof value !== 'string' || !CJK.test(value.trim())) throw new Error(`PM 工作流 ${slug} 缺少有效字段 ${key}`)
+  return value.trim()
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -93,6 +104,15 @@ function readRegularFile(path: string, label: string): Buffer {
   }
   if (!stats.isFile()) throw new Error(`${label} 不是普通文件`)
   return readFileSync(path)
+}
+
+/** 与编译器同一规范：BOM 去掉，CRLF/CR 折成 LF。摘要和安装都用这份文本，不认磁盘上的换行字节。 */
+function normalizeLf(bytes: Buffer): string {
+  return bytes.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+}
+
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
 function readMarker(targetDir: string): PackMarker | null {
@@ -145,7 +165,7 @@ function inspectDirectory(dir: string, workflow: PackedWorkflow): DirectoryInspe
   }
   let actualSha256: string
   try {
-    actualSha256 = createHash('sha256').update(readRegularFile(join(target, 'SKILL.md'), '已安装 PM 工作流的 SKILL.md')).digest('hex')
+    actualSha256 = sha256Text(normalizeLf(readRegularFile(join(target, 'SKILL.md'), '已安装 PM 工作流的 SKILL.md')))
   } catch {
     return { exists: true, managed: false, current: false }
   }
@@ -194,6 +214,9 @@ function loadBundledPack(packDir: string): BundledPack {
     const name = requireString(item, 'name', 'PM 工作流条目')
     const domain = requireString(item, 'domain', 'PM 工作流条目')
     const description = requireString(item, 'description', 'PM 工作流条目')
+    const label = requireChineseCopy(item, 'label', slug)
+    const summary = requireChineseCopy(item, 'summary', slug)
+    const inputLabel = requireChineseCopy(item, 'inputLabel', slug)
     const sourceSha256 = requireString(item, 'sourceSha256', 'PM 工作流条目')
     if (!SAFE_SLUG.test(slug) || slug !== `pm-wf-${name}`) throw new Error(`PM 工作流 slug 非法: ${slug}`)
     if (!SAFE_NAME.test(name) || !SAFE_DOMAIN.test(domain) || id !== `${domain}/${name}`) throw new Error(`PM 工作流标识非法: ${id}`)
@@ -204,17 +227,16 @@ function loadBundledPack(packDir: string): BundledPack {
     if (!Array.isArray(item.dependencies) || !item.dependencies.every((dependency) => typeof dependency === 'string')) {
       throw new Error(`PM 工作流内嵌依赖清单非法: ${slug}`)
     }
-    const contentBytes = readRegularFile(join(packDir, 'skills', slug, 'SKILL.md'), `PM 工作流 ${slug} 的 SKILL.md`)
-    const actualSha256 = createHash('sha256').update(contentBytes).digest('hex')
+    const content = normalizeLf(readRegularFile(join(packDir, 'skills', slug, 'SKILL.md'), `PM 工作流 ${slug} 的 SKILL.md`))
+    const actualSha256 = sha256Text(content)
     if (actualSha256 !== sourceSha256) throw new Error(`PM 工作流 ${slug} 的 SKILL.md 摘要不匹配`)
-    const content = contentBytes.toString('utf8')
     if (!content.startsWith(`---\nname: ${slug}\n`) || !content.includes('\ndisable-model-invocation: true\n')) {
       throw new Error(`PM 工作流 ${slug} 的前置元数据无效`)
     }
     ids.add(id)
     slugs.add(slug)
     workflows.push({
-      id, slug, name, domain, description, sourceSha256, content,
+      id, slug, name, domain, description, label, summary, inputLabel, sourceSha256, content,
       ...(typeof argumentHint === 'string' ? { argumentHint } : {}),
     })
   }
@@ -261,6 +283,9 @@ export function getPmSkillsPackInfoFromPaths(paths: InstallPaths): PmSkillsPackI
       name: workflow.name,
       domain: workflow.domain,
       description: workflow.description,
+      label: workflow.label,
+      summary: workflow.summary,
+      inputLabel: workflow.inputLabel,
       ...(workflow.argumentHint !== undefined ? { argumentHint: workflow.argumentHint } : {}),
       installed,
       updateAvailable,

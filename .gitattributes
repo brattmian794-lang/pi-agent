@@ -1,0 +1,2 @@
+# PM 工作流资源按编译器与 manifest 的 LF 摘要分发，Windows 检出也不能改成 CRLF。
+apps/electron/resources/pm-skills/** text eol=lf

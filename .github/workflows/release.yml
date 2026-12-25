@@ -394,6 +394,9 @@ jobs:
       - name: 安装依赖
         run: bun install --frozen-lockfile
 
+      - name: 校验 PM 工作流资源
+        run: bun test --isolate scripts/pm-skills/build.test.ts apps/electron/src/main/lib/pm-skills-pack.test.ts
+
       # 准备当前 runner 架构的 OfficeCLI 资源
       - name: 准备 OfficeCLI（Windows x64）
         run: bun run --filter='@proma/electron' prepare:officecli
