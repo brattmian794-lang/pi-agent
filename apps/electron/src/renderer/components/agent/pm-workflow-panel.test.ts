@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { PmSkillsPackWorkflow } from '@proma/shared'
 import {
+  buildPmWorkflowSendPreview,
   buildPmWorkflowTopicPlaceholder,
   buildPmWorkflowUserMessage,
   selectEnabledPmWorkflows,
@@ -46,6 +47,18 @@ describe('会话工作流面板', () => {
   test('空主题不能组成可发送消息', () => {
     expect(buildPmWorkflowUserMessage('写需求说明', '   ').endsWith('：')).toBe(true)
     expect(buildPmWorkflowUserMessage('写需求说明', '   ').split('：')[1]).toBe('')
+  })
+
+  test('发送前确认展示中文名和完整消息，空主题不能确认', () => {
+    const preview = buildPmWorkflowSendPreview(' 写需求说明 ', ' 企业客户 SSO ')
+    expect(preview).toEqual({
+      label: '写需求说明',
+      topic: '企业客户 SSO',
+      message: '用工作流「写需求说明」处理：企业客户 SSO',
+    })
+    expect(preview?.message).not.toContain('pm-wf-')
+    expect(buildPmWorkflowSendPreview('写需求说明', '   ')).toBeNull()
+    expect(buildPmWorkflowSendPreview('  ', '企业客户 SSO')).toBeNull()
   })
 
   test('占位提示去掉尖括号英文，没有提示时回退到输入标签', () => {

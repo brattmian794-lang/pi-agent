@@ -1199,15 +1199,15 @@ export class AgentOrchestrator {
       const getPermissionMode = (): PromaPermissionMode =>
         this.sessionPermissionModes.get(sessionId) ?? initialPermissionMode
 
+      const sessionContextDirectory = resolveSessionWorkbenchContextDir(
+        workspace,
+        sessionId,
+        getSessionWorkbenchLayout(sessionMeta),
+      )
       // 计划工件只允许来自当前会话的工作台 plan/ 目录；ExitPlanMode 服务会做 realpath + 哈希复核。
-      const sessionPlanDirectory = (() => {
-        const sessionContextDirectory = resolveSessionWorkbenchContextDir(
-          workspace,
-          sessionId,
-          getSessionWorkbenchLayout(sessionMeta),
-        )
-        return sessionContextDirectory ? join(sessionContextDirectory, 'plan') : undefined
-      })()
+      const sessionPlanDirectory = sessionContextDirectory
+        ? join(sessionContextDirectory, 'plan')
+        : undefined
       // 计划目录由 Proma 创建，确保后续路径策略不需要为首次写入放宽符号链接校验。
       // 运行中切换到 Plan 模式时，也会在首次写入前调用此函数。
       const ensureSessionPlanDirectory = (): boolean => {
@@ -1653,6 +1653,7 @@ export class AgentOrchestrator {
         ...(mentionedSkills?.length ? { skillMentions: mentionedSkills } : {}),
         onSkillActivated: recordSkillActivation,
         ...(isCompactCommand ? { compactRequest: true } : {}),
+        ...(sessionContextDirectory ? { sessionContextDirectory } : {}),
         ...(sessionMeta?.codexFastMode && channel.provider === 'openai-codex' ? { codexFastMode: true } : {}),
         ...(codexOAuthCredentials && {
           codexOAuthCredentials,

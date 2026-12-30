@@ -6,7 +6,7 @@
 
 import * as React from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
-import { Blocks, Brain, CalendarDays, Clock, Columns2, FolderOpen, Globe, ListTodo, MessageCircle, PanelRight, Plus, Repeat2, ServerCog, SquareTerminal, X } from 'lucide-react'
+import { Blocks, Brain, CalendarDays, Clock, Columns2, FolderOpen, Globe, ListTodo, MessageCircle, PanelRight, Plus, Repeat2, Route, ServerCog, SquareTerminal, X } from 'lucide-react'
 import { OBSIDIAN_NAME, ObsidianIcon } from '@/components/obsidian/obsidian-brand'
 import { cn } from '@/lib/utils'
 import { getScrollLeftToRevealTab } from '@/lib/tab-visibility'
@@ -181,14 +181,22 @@ export function DiffPanelTabBar({
     return () => tabList.removeEventListener('scroll', syncScrollbarThumb)
   }, [syncScrollbarThumb])
 
-  // 右侧 Tab 栏只有横向溢出；让普通滚轮与 Shift + 滚轮都直接横向浏览标签。
+  // 右侧 Tab 栏只有横向溢出。能横向滚动时才接管滚轮；到头或没有溢出时放行，
+  // 避免无条件 preventDefault 把下方内容的纵向滚动吃掉。
   React.useEffect(() => {
     const tabList = tabListRef.current
     if (!tabList) return
 
     const handleWheel = (event: WheelEvent): void => {
+      const delta = event.deltaY || event.deltaX
+      if (!delta) return
+      const maxScrollLeft = tabList.scrollWidth - tabList.clientWidth
+      if (maxScrollLeft <= 0) return
+      const atStart = tabList.scrollLeft <= 0
+      const atEnd = tabList.scrollLeft >= maxScrollLeft - 1
+      if ((delta < 0 && atStart) || (delta > 0 && atEnd)) return
       event.preventDefault()
-      tabList.scrollLeft += event.deltaY || event.deltaX
+      tabList.scrollLeft += delta
     }
 
     tabList.addEventListener('wheel', handleWheel, { passive: false })
@@ -515,6 +523,10 @@ export function DiffPanelTabBar({
                 <DropdownMenuItem onSelect={() => onOpenWorkspaceComponent('memory')}>
                   <Brain className="size-3.5" />
                   打开项目记忆
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => onOpenWorkspaceComponent('workflow')}>
+                  <Route className="size-3.5" />
+                  打开工作流
                 </DropdownMenuItem>
               </>
             )}

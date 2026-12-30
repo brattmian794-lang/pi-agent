@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { Dispatcher } from 'undici'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, createWriteStream } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, createWriteStream } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import type {
@@ -36,6 +36,15 @@ import {
   createSkillActivationFromPath,
 } from '@proma/shared'
 import type { CanUseToolOptions, PermissionResult } from '../agent-permission-service'
+import {
+  appendSessionTaskEvent,
+  loadSessionTasks,
+  resolveSessionTasksPath,
+  type SessionTaskEvent,
+  type SessionTaskItem,
+  type SessionTaskOp,
+  type SessionTaskStatus,
+} from '../session-task-ledger'
 import {
   AGENT_RETRY_BASE_DELAY_MS,
   AGENT_RETRY_MAX_DELAY_MS,
@@ -93,6 +102,7 @@ import {
 } from './pi-message-adapter'
 import { DEFAULT_CONTEXT_WINDOW, buildModel } from './pi-model-registry'
 import { PendingPromptSkillActivationTracker } from './pi-skill-activation-tracker'
+import { preparePmWorkflowSkillPrompt } from '../pm-workflow-skill-prompt'
 import { normalizePiToolResultDetails, serializePiToolResultPayload } from './pi-tool-result-json'
 import {
   classifyDeterministicRetryStop,
@@ -569,6 +579,8 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
   onXaiOAuthCredentialsRefreshed?: (credentials: XaiOAuthCredentials) => void | Promise<void>
   /** 会话级 OpenAI（Codex OAuth / Responses API）思考深度。 */
   openAIThinkingLevel?: AgentThinkingLevel
+  /** 会话工作台 contextDir。任务账本写到这里的 tasks.jsonl，不进消息 JSONL，也不进 plan/。 */
+  sessionContextDirectory?: string
 }
 
 interface ActivePiSession {
@@ -585,6 +597,7 @@ interface ActivePiSession {
   disposed: boolean
   runtimeGuard?: AgentRuntimeGuard
   skillWorkspaceSlug?: string
+  additionalSkillPaths?: string[]
   pendingSkillActivations: PendingPromptSkillActivationTracker
   onSkillActivated?: (activations: SkillActivation[], userMessageUuid: string) => void
   /** 已收到 tool_execution_start 但尚未收到 tool_execution_end 的工具调用（toolCallId → 展示名）。 */
@@ -603,14 +616,7 @@ interface PendingInterruptPrompt {
   rejectAccepted: (error: unknown) => void
 }
 
-interface PromaTaskItem {
-  id: string
-  subject: string
-  status: 'pending' | 'in_progress' | 'completed' | 'blocked' | 'cancelled' | 'error' | 'deleted'
-  description?: string
-  activeForm?: string
-  blocks?: string[]
-}
+type PromaTaskItem = SessionTaskItem
 
 interface AssistantMessageState {
   uuid?: string
@@ -1065,21 +1071,39 @@ interface PreparedPromptWithSkills {
   activations: SkillActivation[]
 }
 
+function mergePreparedPrompts(
+  base: PreparedPromptWithSkills,
+  extra: PreparedPromptWithSkills,
+): PreparedPromptWithSkills {
+  if (extra.content === base.content && extra.activations.length === 0) return base
+  const seen = new Set(base.activations.map((activation) => activation.slug))
+  return {
+    content: extra.content,
+    activations: [
+      ...base.activations,
+      ...extra.activations.filter((activation) => !seen.has(activation.slug)),
+    ],
+  }
+}
+
 async function preparePromptWithPromaSkills(
   resourceLoader: ResourceLoader,
   prompt: string,
   explicitSkillNames?: string[],
   workspaceSlug?: string,
+  additionalSkillPaths?: string[],
 ): Promise<PreparedPromptWithSkills> {
   await resourceLoader.reload()
 
   const requestedNames = explicitSkillNames?.length ? explicitSkillNames : extractSkillCommandNames(prompt)
-  if (requestedNames.length === 0) return { content: prompt, activations: [] }
+  const workflowSkillsDir = additionalSkillPaths?.find((path) => path.trim() !== '')
+  const workflowPrepared = preparePmWorkflowSkillPrompt(prompt, explicitSkillNames, workflowSkillsDir, workspaceSlug)
+  if (requestedNames.length === 0) return workflowPrepared
 
   const skillLookup = buildSkillLookup(resourceLoader.getSkills().skills)
   const blocks: string[] = []
   const activations: SkillActivation[] = []
-  const injectedSkillNames = new Set<string>()
+  const injectedSkillNames = new Set<string>(workflowPrepared.activations.map((activation) => activation.name))
 
   for (const requestedName of requestedNames) {
     const skill = skillLookup.get(requestedName)
@@ -1097,11 +1121,11 @@ async function preparePromptWithPromaSkills(
     blocks.push(block)
   }
 
-  if (blocks.length === 0) return { content: prompt, activations: [] }
-  return {
-    content: `${blocks.join('\n\n')}\n\n${prompt}`,
+  if (blocks.length === 0) return workflowPrepared
+  return mergePreparedPrompts(workflowPrepared, {
+    content: `${blocks.join('\n\n')}\n\n${workflowPrepared.content}`,
     activations,
-  }
+  })
 }
 
 function getPiUserMessageText(message: unknown): string | undefined {
@@ -1412,10 +1436,12 @@ function stringFromInput(input: Record<string, unknown>, keys: string[], fallbac
  * 显式 ID 仅为旧调用格式保留兼容，不应覆盖正常的 opaque toolCallId。
  */
 export function resolvePromaTaskId(input: Record<string, unknown>, toolCallId: string): string {
-  return stringFromInput(input, ['id', 'taskId', 'task_id'], toolCallId)
+  const explicit = stringFromInput(input, ['id', 'taskId', 'task_id'])
+  if (toolCallId.trim() && explicit && explicit !== toolCallId) return toolCallId
+  return explicit || toolCallId
 }
 
-function normalizeTaskStatus(value: unknown, fallback: PromaTaskItem['status']): PromaTaskItem['status'] {
+function normalizeTaskStatus(value: unknown, fallback: SessionTaskStatus): SessionTaskStatus {
   if (
     value === 'pending' ||
     value === 'in_progress' ||
@@ -1432,12 +1458,65 @@ function normalizeTaskStatus(value: unknown, fallback: PromaTaskItem['status']):
 
 function normalizeStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
-  const items = value.map((item) => String(item).trim()).filter(Boolean)
-  return items.length > 0 ? items : undefined
+  return value.map((item) => String(item).trim()).filter(Boolean)
 }
 
-function buildPromaProductToolDefinitions(sdk: PiSdk, canUseTool: PiAgentQueryOptions['canUseTool']): ToolDefinition[] {
-  const tasks = new Map<string, PromaTaskItem>()
+interface SessionTaskLedgerBinding {
+  sessionId: string
+  /** 会话工作台 contextDir；缺省时任务只留在本次进程内存，不回写消息 JSONL。 */
+  contextDir?: string
+}
+
+function assertTaskLedgerDirectory(contextDir: string | undefined): void {
+  if (!contextDir) return
+  if (!existsSync(contextDir)) return
+  if (!statSync(contextDir).isDirectory()) {
+    throw new Error(`任务账本目录不可用: ${contextDir}`)
+  }
+}
+
+function bindSessionTaskLedger(binding: SessionTaskLedgerBinding): {
+  tasks: Map<string, PromaTaskItem>
+  commit: (op: SessionTaskOp, task: PromaTaskItem) => void
+} {
+  assertTaskLedgerDirectory(binding.contextDir)
+  const filePath = binding.contextDir ? resolveSessionTasksPath(binding.contextDir) : undefined
+  if (filePath && existsSync(filePath) && !statSync(filePath).isFile()) {
+    throw new Error(`任务账本路径不是文件: ${filePath}`)
+  }
+  const tasks = filePath ? loadSessionTasks(filePath) : new Map<string, PromaTaskItem>()
+  return {
+    tasks,
+    commit(op, task) {
+      if (!filePath) {
+        tasks.set(task.id, task)
+        return
+      }
+      const event: SessionTaskEvent = {
+        v: 1,
+        ts: Date.now(),
+        sessionId: binding.sessionId,
+        op,
+        task,
+      }
+      appendSessionTaskEvent(filePath, event)
+      tasks.set(task.id, task)
+    },
+  }
+}
+
+interface TaskToolSdk {
+  defineTool(definition: ToolDefinition): ToolDefinition
+}
+
+const fallbackPiSdk: TaskToolSdk = {
+  defineTool(definition: ToolDefinition): ToolDefinition {
+    return definition
+  },
+}
+
+export function createPromaTaskTools(ledger: SessionTaskLedgerBinding, sdk: TaskToolSdk = fallbackPiSdk): ToolDefinition[] {
+  const { tasks, commit } = bindSessionTaskLedger(ledger)
 
   const definitions = [
     sdk.defineTool({
@@ -1505,16 +1584,19 @@ function buildPromaProductToolDefinitions(sdk: PiSdk, canUseTool: PiAgentQueryOp
       }),
       async execute(toolCallId, params) {
         const input = params as Record<string, unknown>
+        if (!toolCallId.trim()) throw new Error('任务 ID 不能为空')
         const id = resolvePromaTaskId(input, toolCallId)
+        if (!id.trim()) throw new Error('任务 ID 不能为空')
+        const blocks = normalizeStringArray(input.blocks)
         const task: PromaTaskItem = {
           id,
           subject: stringFromInput(input, ['subject', 'title', 'name'], `任务 #${id}`),
           status: 'pending',
-          description: typeof input.description === 'string' ? input.description : undefined,
-          activeForm: typeof input.activeForm === 'string' ? input.activeForm : undefined,
-          blocks: normalizeStringArray(input.blocks),
+          ...(typeof input.description === 'string' ? { description: input.description } : {}),
+          ...(typeof input.activeForm === 'string' ? { activeForm: input.activeForm } : {}),
+          ...(blocks !== undefined ? { blocks } : {}),
         }
-        tasks.set(id, task)
+        commit('create', task)
         return createJsonToolResult({ task })
       },
     }),
@@ -1544,15 +1626,20 @@ function buildPromaProductToolDefinitions(sdk: PiSdk, canUseTool: PiAgentQueryOp
         const id = stringFromInput(input, ['taskId', 'task_id', 'id'])
         if (!id) throw new Error('taskId 必填')
         const existing = tasks.get(id)
+        const nextBlocks = Array.isArray(input.blocks) ? normalizeStringArray(input.blocks) : existing?.blocks
         const task: PromaTaskItem = {
           id,
           subject: stringFromInput(input, ['subject', 'title', 'name'], existing?.subject ?? `任务 #${id}`),
           status: normalizeTaskStatus(input.status, existing?.status ?? 'pending'),
-          description: typeof input.description === 'string' ? input.description : existing?.description,
-          activeForm: typeof input.activeForm === 'string' ? input.activeForm : existing?.activeForm,
-          blocks: normalizeStringArray(input.blocks) ?? existing?.blocks,
+          ...((typeof input.description === 'string' ? input.description : existing?.description) !== undefined
+            ? { description: typeof input.description === 'string' ? input.description : existing?.description }
+            : {}),
+          ...((typeof input.activeForm === 'string' ? input.activeForm : existing?.activeForm) !== undefined
+            ? { activeForm: typeof input.activeForm === 'string' ? input.activeForm : existing?.activeForm }
+            : {}),
+          ...(nextBlocks !== undefined ? { blocks: nextBlocks } : {}),
         }
-        tasks.set(id, task)
+        commit(task.status === 'deleted' ? 'delete' : 'update', task)
         return createJsonToolResult({ task })
       },
     }),
@@ -1569,14 +1656,14 @@ function buildPromaProductToolDefinitions(sdk: PiSdk, canUseTool: PiAgentQueryOp
         const id = stringFromInput(input, ['taskId', 'task_id', 'id'])
         if (!id) throw new Error('taskId 必填')
         const task = tasks.get(id)
-        if (!task) throw new Error(`任务不存在: ${id}`)
+        if (!task || task.status === 'deleted') throw new Error(`任务不存在: ${id}`)
         return createJsonToolResult({ task })
       },
     }),
     sdk.defineTool({
       name: 'TaskList',
       label: '任务列表',
-      description: '列出当前 turn 中已创建的可见进度任务。',
+      description: '列出当前会话已创建的可见进度任务。',
       promptSnippet: '列出可见进度任务。',
       parameters: Type.Object({
         reason: Type.Optional(Type.String({ description: '读取任务列表的原因。' })),
@@ -1588,7 +1675,7 @@ function buildPromaProductToolDefinitions(sdk: PiSdk, canUseTool: PiAgentQueryOp
     sdk.defineTool({
       name: 'TodoRead',
       label: '读取待办',
-      description: '读取当前 turn 的任务列表。兼容 Claude SDK 的 TodoRead。',
+      description: '读取当前会话的任务列表。兼容 Claude SDK 的 TodoRead。',
       promptSnippet: '读取当前待办列表。',
       parameters: Type.Object({}),
       async execute() {
@@ -1598,7 +1685,15 @@ function buildPromaProductToolDefinitions(sdk: PiSdk, canUseTool: PiAgentQueryOp
 
   ] as unknown as ToolDefinition[]
 
-  return definitions.map((tool) =>
+  return definitions
+}
+
+function buildPromaProductToolDefinitions(
+  sdk: PiSdk,
+  canUseTool: PiAgentQueryOptions['canUseTool'],
+  ledger: SessionTaskLedgerBinding,
+): ToolDefinition[] {
+  return createPromaTaskTools(ledger, sdk).map((tool) =>
     wrapToolWithPermission(tool as unknown as ToolDefinition<TSchema, unknown, unknown>, { canUseTool }) as ToolDefinition)
 }
 
@@ -2180,6 +2275,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
     const retryRunStartedAt = input.retryRunStartedAt ?? Date.now()
     active.runtimeGuard = runtimeGuard
     active.skillWorkspaceSlug = input.skillWorkspaceSlug
+    active.additionalSkillPaths = input.additionalSkillPaths
     active.onSkillActivated = input.onSkillActivated
     let unsubscribe: (() => void) | undefined
     let requestProxyDispatcher: Dispatcher | undefined
@@ -2253,7 +2349,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
             run: async (commandId) => this.backgroundService!.run(input.sessionId, commandId),
           } : undefined),
         ),
-        ...buildPromaProductToolDefinitions(sdk, input.canUseTool),
+        ...buildPromaProductToolDefinitions(sdk, input.canUseTool, {
+          sessionId: input.sessionId,
+          contextDir: input.sessionContextDirectory,
+        }),
         ...wrapCustomToolDefinitions(input.customTools, input.canUseTool),
       ]
 
@@ -2855,6 +2954,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                   promptInput.content,
                   promptInput.skillMentions,
                   input.skillWorkspaceSlug,
+                  input.additionalSkillPaths,
                 )
             } catch (error) {
               currentInterrupt?.rejectAccepted(error)
@@ -3034,6 +3134,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         message.message.content,
         options?.skillMentions,
         active.skillWorkspaceSlug,
+        active.additionalSkillPaths,
       )
       : { content: message.message.content, activations: [] }
     const content = preparedPrompt.content

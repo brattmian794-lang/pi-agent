@@ -494,6 +494,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const [defaultChannelId, setDefaultChannelId] = useAtom(agentChannelIdAtom)
   const [defaultModelId, setDefaultModelId] = useAtom(agentModelIdAtom)
   const sessions = useAtomValue(agentSessionsAtom)
+  const sessionWorkbenchLayout = sessions.find((session) => session.id === sessionId)?.sessionWorkbenchLayout
   const planningGroups = useAtomValue(todoPlanningGroupsAtom)
   const [todoDialogOpen, setTodoDialogOpen] = React.useState(false)
   const [todoDraftTitle, setTodoDraftTitle] = React.useState('')
@@ -3016,8 +3017,9 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         {/* 临时 Agent 已由右侧 Tab 表明归属，避免在窄面板重复渲染全局标题栏。 */}
         {!embedded && <AgentHeader sessionId={sessionId} />}
 
+        <div className="flex min-h-0 flex-1 overflow-hidden">
         <div className={cn(
-          'flex min-h-0 flex-1 w-full flex-col overflow-hidden',
+          'flex min-h-0 min-w-0 flex-1 w-full flex-col overflow-hidden',
           embedded ? 'max-w-none' : 'max-w-[min(72rem,100%)] mx-auto',
         )}>
         {/* 消息区域 */}
@@ -3191,6 +3193,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           </div>
         </div>
         )}
+        </div>
         </div>
       </div>
 

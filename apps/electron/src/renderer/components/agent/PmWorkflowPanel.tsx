@@ -1,11 +1,20 @@
 /**
  * 会话输入栏的 PM 工作流入口。
- * 用户按中文名选已启用工作流，填写主题后发送；slug 只通过 mentionedSkills 传出。
+ * 用户按中文名选已启用工作流，填写主题后先确认再发送；slug 只通过 mentionedSkills 传出。
  */
 
 import * as React from 'react'
 import { Briefcase, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -13,6 +22,11 @@ import { inputToolbarButtonClass } from '@/components/ai-elements/input-toolbar-
 import { cn } from '@/lib/utils'
 import { groupByDomain } from '@/components/agent-skills/PmSkillsPackDialog'
 import type { PmSkillsPackWorkflow } from '@proma/shared'
+import {
+  buildPmWorkflowSendPreview,
+  buildPmWorkflowTopicPlaceholder,
+  selectEnabledPmWorkflows,
+} from './pm-workflow-panel'
 
 const DOMAIN_LABELS: Record<string, string> = {
   'pm-data-analytics': '数据分析',
@@ -24,11 +38,6 @@ const DOMAIN_LABELS: Record<string, string> = {
   'pm-product-strategy': '产品战略',
   'pm-toolkit': '通用工具',
 }
-import {
-  buildPmWorkflowTopicPlaceholder,
-  buildPmWorkflowUserMessage,
-  selectEnabledPmWorkflows,
-} from './pm-workflow-panel'
 
 interface PmWorkflowPanelProps {
   workspaceSlug: string | null
@@ -49,6 +58,7 @@ export function PmWorkflowPanel({
   const [workflows, setWorkflows] = React.useState<PmSkillsPackWorkflow[]>([])
   const [selected, setSelected] = React.useState<PmSkillsPackWorkflow | null>(null)
   const [topic, setTopic] = React.useState('')
+  const [pendingSend, setPendingSend] = React.useState<{ slug: string, message: string, label: string, topic: string } | null>(null)
   const requestIdRef = React.useRef(0)
 
   React.useEffect(() => {
@@ -89,10 +99,22 @@ export function PmWorkflowPanel({
     setTopic('')
   }
 
-  const submitTopic = (): void => {
-    if (!selected || !trimmedTopic) return
-    onSend(buildPmWorkflowUserMessage(selected.label, trimmedTopic), selected.slug)
+  const requestSend = (): void => {
+    if (!selected) return
+    const preview = buildPmWorkflowSendPreview(selected.label, topic)
+    if (!preview) return
+    setPendingSend({ slug: selected.slug, ...preview })
     closeTopic()
+  }
+
+  const cancelSend = (): void => {
+    setPendingSend(null)
+  }
+
+  const confirmSend = (): void => {
+    if (!pendingSend) return
+    onSend(pendingSend.message, pendingSend.slug)
+    setPendingSend(null)
     setOpen(false)
   }
 
@@ -119,7 +141,7 @@ export function PmWorkflowPanel({
         <PopoverContent align="start" className="w-80 p-0" onOpenAutoFocus={(event) => event.preventDefault()}>
           <div className="border-b border-border/60 px-3 py-2">
             <p className="text-sm font-medium text-foreground">工作流</p>
-            <p className="text-xs text-muted-foreground">选择一项，填写主题后发送。</p>
+            <p className="text-xs text-muted-foreground">选择一项，填写主题，确认后发送。</p>
           </div>
           <div className="max-h-80 overflow-y-auto p-1">
             {!workspaceSlug && (
@@ -196,7 +218,7 @@ export function PmWorkflowPanel({
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                       event.preventDefault()
-                      submitTopic()
+                      requestSend()
                     }
                   }}
                   placeholder={buildPmWorkflowTopicPlaceholder(selected.argumentHint, selected.inputLabel)}
@@ -205,12 +227,34 @@ export function PmWorkflowPanel({
               </label>
               <DialogFooter>
                 <Button type="button" variant="ghost" onClick={closeTopic}>取消</Button>
-                <Button type="button" disabled={!trimmedTopic} onClick={submitTopic}>发送</Button>
+                <Button type="button" disabled={!trimmedTopic} onClick={requestSend}>下一步</Button>
               </DialogFooter>
             </>
           )}
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={pendingSend !== null} onOpenChange={(next) => { if (!next) cancelSend() }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认发送工作流</AlertDialogTitle>
+            <AlertDialogDescription>
+              发送后会按「{pendingSend?.label}」处理这个主题。现在还可以取消。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {pendingSend && (
+            <div className="space-y-2 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-sm">
+              <p className="text-foreground"><span className="text-muted-foreground">工作流：</span>{pendingSend.label}</p>
+              <p className="text-foreground"><span className="text-muted-foreground">主题：</span>{pendingSend.topic}</p>
+              <p className="break-words text-xs text-muted-foreground">{pendingSend.message}</p>
+            </div>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <Button type="button" onClick={confirmSend}>确认发送</Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   )
 }

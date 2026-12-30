@@ -1,6 +1,7 @@
 /**
  * PM 工作流 skill 只通过 skillMentions 注入 SKILL.md 正文。
  * 它们带 disable-model-invocation，没有对应的可调用工具，不能写进 mentioned_tools。
+ * 正文注入另见 pm-workflow-skill-prompt.ts：面板用户消息不含 /skill: 前缀。
  */
 const PM_WORKFLOW_SKILL_SLUG = /^pm-wf-[a-z0-9]+(?:-[a-z0-9]+)*$/
 
@@ -10,7 +11,7 @@ export function isPmWorkflowSkillSlug(slug: string): boolean {
 
 /**
  * 把用户显式引用的普通 Skill / MCP 编成 mentioned_tools。
- * 纯 PM 工作流引用返回空串：正文已由 skillMentions 注入，不再要求模型二次调用。
+ * 正文由 preparePmWorkflowSkillPrompt 从工作区 skills 目录直接注入，不要求模型二次调用。
  */
 export function buildMentionedToolsPrompt(
   mentionedSkills: string[] | undefined,

@@ -12,7 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { cn } from '@/lib/utils'
 import type { PmSkillsPackInfo, PmSkillsPackInstallResult, PmSkillsPackWorkflow } from '@proma/shared'
 
-const DOMAIN_LABELS: Record<string, string> = {
+export const DOMAIN_LABELS: Record<string, string> = {
   'pm-data-analytics': '数据分析',
   'pm-execution': '产品执行',
   'pm-go-to-market': '上市策略',

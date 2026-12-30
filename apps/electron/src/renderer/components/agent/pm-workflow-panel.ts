@@ -15,6 +15,24 @@ export function buildPmWorkflowUserMessage(label: string, topic: string): string
   return `用工作流「${label.trim()}」处理：${topic.trim()}`
 }
 
+/** 发送前确认要展示的内容。主题为空时不能进入确认。 */
+export interface PmWorkflowSendPreview {
+  label: string
+  topic: string
+  message: string
+}
+
+export function buildPmWorkflowSendPreview(label: string, topic: string): PmWorkflowSendPreview | null {
+  const trimmedLabel = label.trim()
+  const trimmedTopic = topic.trim()
+  if (!trimmedLabel || !trimmedTopic) return null
+  return {
+    label: trimmedLabel,
+    topic: trimmedTopic,
+    message: buildPmWorkflowUserMessage(trimmedLabel, trimmedTopic),
+  }
+}
+
 /** 去掉尖括号英文占位，转成中文提示；没有可用内容时用输入标签 */
 export function buildPmWorkflowTopicPlaceholder(argumentHint: string | undefined, inputLabel: string): string {
   const hint = (argumentHint ?? '')

@@ -334,14 +334,22 @@ function TabBarInner({
     document.addEventListener('pointerup', handleUp)
   }, [tabs, onDragStart, onTearOff])
 
-  // 鼠标滚轮横向滚动（使用原生事件监听器以支持 preventDefault）
+  // 鼠标滚轮横向滚动。只有还能横向滚动时才 preventDefault；到头或没有溢出时放行，
+  // 避免标签栏把下方内容的纵向滚动吃掉。
   React.useEffect(() => {
     const el = scrollRef.current
     if (!el) return
 
     const handleWheel = (e: WheelEvent) => {
+      const delta = e.deltaY || e.deltaX
+      if (!delta) return
+      const maxScrollLeft = el.scrollWidth - el.clientWidth
+      if (maxScrollLeft <= 0) return
+      const atStart = el.scrollLeft <= 0
+      const atEnd = el.scrollLeft >= maxScrollLeft - 1
+      if ((delta < 0 && atStart) || (delta > 0 && atEnd)) return
       e.preventDefault()
-      el.scrollLeft += e.deltaY || e.deltaX
+      el.scrollLeft += delta
     }
 
     el.addEventListener('wheel', handleWheel, { passive: false })
