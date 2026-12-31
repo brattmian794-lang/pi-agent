@@ -90,6 +90,7 @@ import { sanitizePiMessageImageContent, sanitizeToolResultImageContent } from '.
 import {
   attachPiStreamTruncationDiagnostics,
   collectUnexecutedToolCalls,
+  collectToolCallsWithoutResult,
   convertPiMessage,
   convertResultMessage,
   displayToolName,
@@ -451,18 +452,26 @@ export function createPiStreamTruncationController(options: {
  * 为「已请求但没执行」的工具调用补写终态 toolResult（#40）。
  *
  * 复用 #36 的终态机制（`createTerminalToolResultMessage` + `settledToolCallIds` 去重），
- * 因此不会产生未配对 tool_calls：被 Pi 执行过的调用（仍在 inFlightToolCalls 里）跳过，
- * 已补写过的跳过。
+ * 因此不会产生未配对 tool_calls：已有 toolResult 的调用跳过，已补写过的跳过。
+ *
+ * 「已有结果」不能只看 `inFlightToolCalls`：流在终止事件前断开时，参数完整的 toolCall
+ * 从未收到 `tool_execution_start`，不在该集合里，却同样没有 toolResult（#47）。
  */
 export function settleUnexecutedToolCalls(
   active: Pick<ActivePiSession, 'inFlightToolCalls' | 'settledToolCallIds' | 'sdkSessionId'> & {
     eventQueue?: { push: (value: SDKMessage) => void }
   },
   message: AssistantMessage,
+  transcript: ReadonlyArray<{ role?: unknown; toolCallId?: unknown }> = [],
 ): string[] {
-  const executedToolCallIds = new Set(active.inFlightToolCalls.keys())
+  const toolCallIdsWithResult = new Set<string>(active.inFlightToolCalls.keys())
+  for (const entry of transcript) {
+    if (entry.role === 'toolResult' && typeof entry.toolCallId === 'string') {
+      toolCallIdsWithResult.add(entry.toolCallId)
+    }
+  }
   const settled: string[] = []
-  for (const ref of collectUnexecutedToolCalls(message, executedToolCallIds)) {
+  for (const ref of collectToolCallsWithoutResult(message, toolCallIdsWithResult)) {
     if (active.settledToolCallIds.has(ref.toolCallId)) continue
     const toolResult = createTerminalToolResultMessage(
       ref.toolCallId,
@@ -475,6 +484,26 @@ export function settleUnexecutedToolCalls(
     settled.push(ref.toolCallId)
   }
   return settled
+}
+
+/**
+ * 是否需要暂存未结算 assistant 供重发时补齐（#47）。
+ *
+ * 只记录确实处于 `aborted` / `error` 且仍有未执行 toolCall 的消息，
+ * 避免成功回合或纯文本错误留下指针，在后续轮次误配同名 toolCall。
+ */
+export function shouldTrackUnsettledTerminalAssistant(
+  message: AssistantMessage | undefined,
+  transcript: ReadonlyArray<{ role?: unknown; toolCallId?: unknown }>,
+): message is AssistantMessage {
+  if (!message || (message.stopReason !== 'aborted' && message.stopReason !== 'error')) return false
+  const answered = new Set<string>()
+  for (const entry of transcript) {
+    if (entry.role === 'toolResult' && typeof entry.toolCallId === 'string') {
+      answered.add(entry.toolCallId)
+    }
+  }
+  return collectToolCallsWithoutResult(message, answered).length > 0
 }
 
 /** 把诊断附加到延迟终态的 assistant 错误消息与 result 上（#40）。 */
@@ -607,6 +636,11 @@ interface ActivePiSession {
   /** 事件队列与 SDK 会话 ID，供 abort / 新 turn 接管时补写终态 tool_result。 */
   eventQueue?: AsyncQueue<SDKMessage>
   sdkSessionId?: string
+  /**
+   * 最近一次流异常终止的 assistant（参数完整但工具从未启动）。
+   * 只留内存，不落盘；用户重发时据此在发送前的内存副本里补齐终态 toolResult。
+   */
+  lastUnsettledTerminalAssistant?: AssistantMessage
 }
 
 interface PendingInterruptPrompt {
@@ -898,13 +932,18 @@ export function createTerminalToolResultMessage(
  * 只按 `toolCallId` 判定配对、不区分结果来源：适配器补写的合成终态
  * （`createTerminalToolResultMessage`）与 Pi 自己产出的结果一视同仁，
  * 因此 t13 的补写不会被误判为未配对。
+ *
+ * `stopReason` 为 `aborted` / `error` 的 assistant 不计入：pi-ai 的 `transformMessages`
+ * 会整条丢弃它们，补齐它们的 toolResult 反而会变成上游拒绝的孤儿 `function_call_output`（#47）。
  */
 export function findUnpairedToolCalls(
-  messages: ReadonlyArray<{ role?: unknown; content?: unknown; toolCallId?: unknown }>,
+  messages: ReadonlyArray<{ role?: unknown; content?: unknown; toolCallId?: unknown; stopReason?: unknown }>,
 ): string[] {
   const pending = new Map<string, string>()
   for (const message of messages) {
     if (message.role === 'assistant' && Array.isArray(message.content)) {
+      const stopReason = message.stopReason
+      if (stopReason === 'aborted' || stopReason === 'error') continue
       for (const block of message.content as ReadonlyArray<{ type?: unknown; id?: unknown; name?: unknown }>) {
         if (block?.type === 'toolCall' && typeof block.id === 'string') {
           pending.set(block.id, typeof block.name === 'string' ? block.name : 'unknown')
@@ -920,6 +959,113 @@ export function findUnpairedToolCalls(
   return [...pending.entries()].map(([toolCallId, toolName]) => (
     toolName === 'unknown' ? toolCallId : `${toolName}(${toolCallId})`
   ))
+}
+
+/**
+ * 发往上游前，把内存副本修成 pi-ai `transformMessages` 实际会发出的形态（#47）。
+ *
+ * 只返回新数组，不改传入的消息对象：transcript 原件继续落盘，诊断与历史回放不受影响。
+ *
+ * pi-ai 的第二遍会 `continue` 掉 `stopReason` 为 `aborted` / `error` 的整条 assistant，
+ * 却无条件保留紧随其后的 toolResult，于是上游收到没有 `function_call` 的孤儿
+ * `function_call_output` 并返回 400（`tool_call_id is not found`）。
+ *
+ * 选方案 B（移除）而不是方案 A（把 stopReason 改写成 `toolUse` 并补占位结果）：
+ * 这些 assistant 是不完整的轮次，pi-ai 丢弃它们正是为了避免重放残缺内容
+ * （例如 reasoning 没有后续 item）；改写成 `toolUse` 会把这段残缺内容重新发给上游。
+ * 移除保持「toolCall 与 toolResult 成对进出」。
+ * 同时丢掉没有任何 assistant toolCall 对应的孤儿 toolResult：pi-ai 会原样转发它，
+ * 上游同样以 `tool_call_id is not found` 拒绝。
+ * 这样预检看到的序列与最终发给上游的序列一致，也不会触发不可重试的阻断错误。
+ */
+export function reconcileAbortedToolCalls<T extends {
+  role?: unknown
+  content?: unknown
+  toolCallId?: unknown
+  stopReason?: unknown
+}>(messages: readonly T[]): T[] {
+  const requestedToolCallIds = new Set<string>()
+  const droppedToolCallIds = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'assistant' || !Array.isArray(message.content)) continue
+    const target = message.stopReason === 'aborted' || message.stopReason === 'error'
+      ? droppedToolCallIds
+      : requestedToolCallIds
+    for (const block of message.content as ReadonlyArray<{ type?: unknown; id?: unknown }>) {
+      if (block?.type === 'toolCall' && typeof block.id === 'string') target.add(block.id)
+    }
+  }
+  const reconciled: T[] = []
+  for (const message of messages) {
+    if (message.role === 'assistant' && Array.isArray(message.content)) {
+      if (message.stopReason === 'aborted' || message.stopReason === 'error') {
+        const keptContent = (message.content as ReadonlyArray<unknown>).filter((block) => {
+          if (!block || typeof block !== 'object') return true
+          return (block as { type?: unknown }).type !== 'toolCall'
+        })
+        if (keptContent.length === 0) continue
+        reconciled.push(keptContent.length === message.content.length ? message : { ...message, content: keptContent })
+        continue
+      }
+    }
+    if (
+      message.role === 'toolResult'
+      && typeof message.toolCallId === 'string'
+      && (droppedToolCallIds.has(message.toolCallId) || !requestedToolCallIds.has(message.toolCallId))
+    ) {
+      continue
+    }
+    reconciled.push(message)
+  }
+  return reconciled
+}
+
+/**
+ * 流异常终止后，用户重发前补齐「参数完整但从未执行」的工具调用的终态结果（#47）。
+ *
+ * 只作用于内存副本：返回新数组，原 transcript 不改。占位结果紧跟在对应 assistant 之后，
+ * 且 stopReason 保持 `aborted` / `error`，随后的 `reconcileAbortedToolCalls` 会把这对
+ * toolCall / toolResult 一起移除，因此不会以孤儿 `function_call_output` 发给上游。
+ * 若投影替换数组后找不到同一 assistant 对象（锚点丢失），直接原样返回，
+ * 既不追加到末尾，也不按 toolCall id 匹配到其他 assistant。
+ */
+export function appendMissingTerminalToolResults<T extends {
+  role?: unknown
+  content?: unknown
+  toolCallId?: unknown
+  stopReason?: unknown
+}>(
+  messages: readonly T[],
+  terminalAssistant: { role?: unknown; content?: unknown; stopReason?: unknown } | undefined,
+): T[] {
+  if (!terminalAssistant || !Array.isArray(terminalAssistant.content)) return [...messages]
+  const stopReason = terminalAssistant.stopReason
+  if (stopReason !== 'aborted' && stopReason !== 'error') return [...messages]
+  const answered = new Set<string>()
+  for (const message of messages) {
+    if (message.role === 'toolResult' && typeof message.toolCallId === 'string') answered.add(message.toolCallId)
+  }
+  const missing: Array<{ id: string; name: string }> = []
+  for (const block of terminalAssistant.content as ReadonlyArray<{ type?: unknown; id?: unknown; name?: unknown }>) {
+    if (block?.type !== 'toolCall' || typeof block.id !== 'string' || answered.has(block.id)) continue
+    missing.push({ id: block.id, name: typeof block.name === 'string' && block.name.length > 0 ? block.name : 'tool' })
+  }
+  if (missing.length === 0) return [...messages]
+  const anchorIndex = messages.lastIndexOf(terminalAssistant as T)
+  const placeholders = missing.map((ref) => ({
+    role: 'toolResult',
+    toolCallId: ref.id,
+    toolName: ref.name,
+    content: [{ type: 'text', text: PI_TOOL_TERMINAL_TEXT.stream_truncated }],
+    isError: true,
+    timestamp: Date.now(),
+  })) as unknown as T[]
+  if (anchorIndex < 0) return [...messages]
+  return [
+    ...messages.slice(0, anchorIndex + 1),
+    ...placeholders,
+    ...messages.slice(anchorIndex + 1),
+  ]
 }
 
 /**
@@ -2445,16 +2591,23 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       session.agent.toolExecution = 'sequential'
       // Pi session artifact 可以来自旧版本，不能假设其历史 tool_result 已通过当前校验。
       // transformContext 在每个 provider 请求前执行，能隔离 resume 的坏图片而不篡改原 artifact。
-      // 同一挂载点承担 #9 的发送前配对校验：历史里只要有一条 toolCall 缺少配对结果，
-      // 上游就会以 400 拒绝整轮请求，必须在发出前拦下并给出可恢复的类别化错误。
+      // #47：同一挂载点先把 aborted/error 轮次的 toolCall 与其 toolResult 成对移出发送副本，
+      // 再做配对校验——判定集合与最终发给上游的序列一致，不再因上游会丢弃的残缺轮次阻断会话。
       const previousTransformContext = session.agent.transformContext
       session.agent.transformContext = async (messages, signal) => {
         const transformed = await previousTransformContext?.(messages, signal) ?? messages
-        const unpairedToolCalls = findUnpairedToolCalls(transformed)
+        // 重发时 Pi 内存 transcript 里可能还没有终态 toolResult（事件队列在停滞时会被丢弃）。
+        // 只补进发送副本：reconcileAbortedToolCalls 随后会把这对 toolCall / toolResult 一起移除。
+        const withTerminalResults = appendMissingTerminalToolResults(
+          transformed,
+          active.lastUnsettledTerminalAssistant,
+        )
+        const reconciled = reconcileAbortedToolCalls(withTerminalResults)
+        const unpairedToolCalls = findUnpairedToolCalls(reconciled)
         if (unpairedToolCalls.length > 0) {
           throw createUnpairedToolCallsError(unpairedToolCalls)
         }
-        return sanitizePiMessageImageContent(transformed)
+        return sanitizePiMessageImageContent(reconciled)
       }
       // Pi 0.86 的 transcript-aware before_agent_start extension 会在下一轮注入动态项目指令。
       if (piAi && input.codexFastMode && input.provider === 'openai-codex' && isCodexFastModeSupportedModel(input.model)) {
@@ -2604,7 +2757,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         if (terminalRetryError) {
           emitTerminalRetryError({ ...terminalRetryError, diagnostics: stop.diagnostics })
         }
-        if (lastAssistant) settleUnexecutedToolCalls(active, lastAssistant)
+        active.lastUnsettledTerminalAssistant = shouldTrackUnsettledTerminalAssistant(lastAssistant, stopMessages ?? [])
+          ? lastAssistant
+          : undefined
+        if (lastAssistant) settleUnexecutedToolCalls(active, lastAssistant, stopMessages ?? [])
 
         if (stopMessages) {
           const terminalResult = convertResultMessage(
@@ -2629,6 +2785,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         try {
           switch (event.type) {
             case 'message_start': {
+              // 新一轮 assistant 已开始，旧未结算 assistant 的临时补齐指针不再适用。
+              if (isAssistantPiMessage(event.message)) {
+                active.lastUnsettledTerminalAssistant = undefined
+              }
               // #40：每个新 turn 重置流观测与「已执行工具」标记，避免上一轮的证据污染本轮判定。
               turnExecutedTool = false
               streamTruncationStopMessages = undefined
@@ -2665,6 +2825,13 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 break
               }
               const isAssistant = isAssistantPiMessage(event.message)
+              if (
+                isAssistant
+                && (event.message as AssistantMessage).stopReason !== 'aborted'
+                && (event.message as AssistantMessage).stopReason !== 'error'
+              ) {
+                active.lastUnsettledTerminalAssistant = undefined
+              }
               const assistantUuid = isAssistant ? assistantUuidFor() : undefined
               const converted = convertPiMessage(event.message, session.sessionId, input.model, {
                 ...(assistantUuid && { uuid: assistantUuid }),
@@ -3099,7 +3266,13 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       const lastAssistant = [...(active.session?.agent.state.messages ?? [])]
         .reverse()
         .find((message): message is AssistantMessage => isAssistantPiMessage(message))
-      if (lastAssistant) settleUnexecutedToolCalls(active, lastAssistant)
+      if (lastAssistant) {
+        const stallTranscript = active.session?.agent.state.messages ?? []
+        active.lastUnsettledTerminalAssistant = shouldTrackUnsettledTerminalAssistant(lastAssistant, stallTranscript)
+          ? lastAssistant
+          : undefined
+        settleUnexecutedToolCalls(active, lastAssistant, stallTranscript)
+      }
     } finally {
       active.eventQueue = originalQueue
     }
@@ -3166,6 +3339,18 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         active.interrupting = true
         // 新 turn 接管前先给 in-flight 工具调用写入终态，避免下一轮 transcript 缺少 toolResult。
         settleInFlightToolCalls(active, 'interrupted')
+        const unsettledAssistant = [...session.agent.state.messages]
+          .reverse()
+          .find((message): message is AssistantMessage => isAssistantPiMessage(message))
+        if (unsettledAssistant) {
+          active.lastUnsettledTerminalAssistant = shouldTrackUnsettledTerminalAssistant(
+            unsettledAssistant,
+            session.agent.state.messages,
+          )
+            ? unsettledAssistant
+            : undefined
+          settleUnexecutedToolCalls(active, unsettledAssistant, session.agent.state.messages)
+        }
         active.interruptAbortPromise ??= session.abort()
           .finally(() => {
             active.interruptAbortPromise = undefined

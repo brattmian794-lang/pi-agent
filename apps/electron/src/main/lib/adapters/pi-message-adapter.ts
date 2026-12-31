@@ -522,3 +522,17 @@ export function collectUnexecutedToolCalls(
   }
   return refs
 }
+
+/**
+ * 流异常终止时，最后一条 assistant 上「还没有结果」的工具调用。
+ *
+ * 与 `collectUnexecutedToolCalls` 的差别：调用方传入的是**已有 toolResult 的 toolCallId**，
+ * 而不是 `inFlightToolCalls`。流在终止事件前断开时，参数完整的 toolCall 从未收到
+ * `tool_execution_start`，不在 in-flight 集合里，却同样需要一条终态结果。
+ */
+export function collectToolCallsWithoutResult(
+  message: AssistantMessage,
+  toolCallIdsWithResult: ReadonlySet<string>,
+): PiUnexecutedToolCall[] {
+  return collectUnexecutedToolCalls(message, toolCallIdsWithResult)
+}

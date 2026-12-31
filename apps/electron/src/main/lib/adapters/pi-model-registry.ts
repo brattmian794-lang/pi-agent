@@ -17,6 +17,7 @@ import {
   isGpt6AstraFamily,
   isGpt6LunaFamily,
   isGpt6SolFamily,
+  isKimiK32FlashModel,
   isMimoV26Model,
   resolveReasoningCapability,
   resolveReasoningProfile,
@@ -30,6 +31,7 @@ import {
 import {
   getPromaUserAgent,
   normalizeAnthropicBaseUrlForSdk,
+  normalizeKimiOpenAIBaseUrl,
   normalizeOpenAIBaseUrlForSdk,
   resolveAnthropicMessagesUrl,
 } from '@proma/core'
@@ -64,6 +66,8 @@ const VOLCENGINE_GLM_MAX_TOKENS = 128_000
 const GLM_53_FAMILY_MAX_TOKENS = 131_072
 /** MiMo-V2.6 系列（pro / flash / pro-ultraspeed）官方最大输出均为 128K。 */
 const MIMO_V26_FAMILY_MAX_TOKENS = 128_000
+/** Kimi K3.2 Flash 官方 max_completion_tokens 默认 131072（最大 1048576）。 */
+const KIMI_K32_FLASH_MAX_TOKENS = 131_072
 const CODEX_BASE_URL = 'https://chatgpt.com/backend-api'
 const CODEX_MAX_TOKENS = 128_000
 /** 已从 ChatGPT Codex 订阅下线、不得再展示或运行的模型。 */
@@ -342,10 +346,19 @@ const DEEPSEEK_V4_FLASH_VISION_MODEL_IDS = new Set([
   'deepseek-v4-flash',
 ])
 
+/**
+ * Kimi K3.2 Flash 官方文档声明原生支持图片输入（仅 base64 或 ms:// 文件 ID），
+ * 但尚未进入 Pi catalog，需要与 Flash 视觉变体一样由已验证的渠道契约兜底。
+ */
+const KIMI_K32_FLASH_VISION_MODEL_IDS = new Set([
+  'kimi-k3.2-flash',
+])
+
 /** 判断模型是否已确认支持原生图片输入。 */
 export function supportsPiNativeImageInput(modelId: string | undefined): boolean {
   const normalized = stripLegacyAgentSdkContextSuffix(modelId)?.trim().toLowerCase()
-  return normalized !== undefined && DEEPSEEK_V4_FLASH_VISION_MODEL_IDS.has(normalized)
+  return normalized !== undefined
+    && (DEEPSEEK_V4_FLASH_VISION_MODEL_IDS.has(normalized) || KIMI_K32_FLASH_VISION_MODEL_IDS.has(normalized))
 }
 
 function applyPiModelCapabilityOverrides(model: PiCatalogModel | undefined): PiCatalogModel | undefined {
@@ -486,6 +499,18 @@ function normalizePiApi(provider: ProviderType): Api {
 
 export function resolvePiApi(provider: ProviderType): Api {
   return normalizePiApi(provider)
+}
+
+/**
+ * Kimi K3.2 Flash 官方只提供 OpenAI 兼容 Chat Completions（base_url `https://api.moonshot.cn/v1`），
+ * 顶层 `reasoning_effort` 也只在该协议下有效，故按模型覆盖 kimi-api 的 Anthropic 默认协议。
+ */
+function isKimiK32FlashOpenAICompat(provider: ProviderType, modelId: string | undefined): boolean {
+  return provider === 'kimi-api' && isKimiK32FlashModel(modelId)
+}
+
+export function resolvePiApiForModel(provider: ProviderType, modelId: string | undefined): Api {
+  return isKimiK32FlashOpenAICompat(provider, modelId) ? 'openai-completions' : resolvePiApi(provider)
 }
 
 function candidatePiProviders(provider: ProviderType): KnownProvider[] {
@@ -680,7 +705,7 @@ export async function resolvePiReasoningCapability(
     modelId: resolvedModelId,
     transport: provider === 'openai-codex' || provider === 'xai'
       ? 'openai-responses'
-      : toReasoningTransport(resolvePiApi(provider)),
+      : toReasoningTransport(resolvePiApiForModel(provider, resolvedModelId)),
   })
   return resolveReasoningCapability({
     profile,
@@ -691,11 +716,12 @@ export async function resolvePiReasoningCapability(
   })
 }
 
-async function resolvePiModelDefaults(input: PiAgentQueryOptions): Promise<PiModelDefaults> {
+export async function resolvePiModelDefaults(input: PiAgentQueryOptions): Promise<PiModelDefaults> {
   const catalogModel = input.model ? await findPiCatalogModel(input.provider, input.model) : undefined
   const codexAlignedCapabilities = getCodexAlignedGPT5Capabilities(input.model)
-  const api = resolvePiApi(input.provider)
+  const api = resolvePiApiForModel(input.provider, input.model)
   const providerSpecificCapabilities = compilePiReasoningCapabilities(api, input.model)
+  const isKimiK32Flash = isKimiK32FlashOpenAICompat(input.provider, input.model)
   const glmModelId = input.model?.toLowerCase()
   const isVolcengineGlm5x = input.provider === 'doubao-api'
     && (glmModelId === 'glm-5.2' || glmModelId === 'glm-5.3')
@@ -712,9 +738,14 @@ async function resolvePiModelDefaults(input: PiAgentQueryOptions): Promise<PiMod
     reasoning: catalogModel?.reasoning ?? true,
     thinkingLevelMap: providerSpecificCapabilities?.thinkingLevelMap
       ?? catalogModel?.thinkingLevelMap,
-    compat: shouldForceAdaptiveThinking
-      ? { ...providerSpecificCapabilities?.compat, forceAdaptiveThinking: true }
-      : providerSpecificCapabilities?.compat,
+    compat: {
+      ...providerSpecificCapabilities?.compat,
+      // Moonshot 自动探测默认发 max_tokens；官方文档要求 max_completion_tokens。
+      ...(isKimiK32Flash ? { maxTokensField: 'max_completion_tokens' as const } : {}),
+      // 官方要求多轮对话与工具调用原样回传完整 assistant message，不能只保留 content。
+      ...(isKimiK32Flash ? { requiresReasoningContentOnAssistantMessages: true as const } : {}),
+      ...(shouldForceAdaptiveThinking ? { forceAdaptiveThinking: true } : {}),
+    },
     input: catalogModel ? [...catalogModel.input] : ['text', 'image'],
     cost: catalogModel ? { ...catalogModel.cost } : { ...ZERO_MODEL_COST },
     // Codex 对齐策略优先；其他模型仍保留 catalog 与 shared inference 中更大的已验证能力。
@@ -727,7 +758,9 @@ async function resolvePiModelDefaults(input: PiAgentQueryOptions): Promise<PiMod
           ? GLM_53_FAMILY_MAX_TOKENS
           : isCatalogMissingMimoV26Family
             ? MIMO_V26_FAMILY_MAX_TOKENS
-            : DEFAULT_MAX_TOKENS)),
+            : isKimiK32Flash
+              ? KIMI_K32_FLASH_MAX_TOKENS
+              : DEFAULT_MAX_TOKENS)),
   }
 }
 
@@ -739,6 +772,11 @@ export function normalizePiBaseUrl(baseUrl: string | undefined, provider: Provid
   }
   if (api === 'openai-responses' || provider === 'custom') {
     return normalizeOpenAIBaseUrlForSdk(normalizedBaseUrl)
+  }
+  // Kimi 渠道默认保存 Anthropic 协议根（`/anthropic`）；K3.2 Flash 走 OpenAI 兼容
+  // Chat Completions，与 OpenAIAdapter 共用同一份还原规则。
+  if (api === 'openai-completions' && provider === 'kimi-api') {
+    return normalizeKimiOpenAIBaseUrl(baseUrl)
   }
   // Pi 的 Google adapter 把 `model.baseUrl` 视为已包含 API 版本的完整根路径，
   // 并明确禁用 Google SDK 自行追加 apiVersion。渠道配置仍以协议根

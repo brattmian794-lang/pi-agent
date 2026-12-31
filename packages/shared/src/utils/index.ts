@@ -28,6 +28,8 @@ export {
   supports1MContext,
   inferContextWindow,
   isMimoV26Model,
+  KIMI_K32_FLASH_MODEL_ID,
+  isKimiK32FlashModel,
 } from './context-window'
 export {
   isGpt6AstraFamily,

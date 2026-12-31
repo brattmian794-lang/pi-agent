@@ -336,6 +336,21 @@ describe('mapAgentErrorToTypedError（#1–#10 上游拒绝类错误独立分类
     expect(result.details?.some((detail) => detail.includes('上游未给出字段级原因'))).toBe(true)
   })
 
+  test('Given #47 上游给出具体 message 与 param When 映射 Then 归为未配对并保留原文', () => {
+    const text =
+      'API error (400): {"message":"Invalid request: tool_call_id  is not found","type":"invalid_request_error","param":"tool_call_id","code":"invalid_request_error"}'
+    const result = mapAgentErrorToTypedError('unknown', text, text)
+
+    // `tool_call_id ... is not found` 是孤儿 toolResult 的上游原文，比泛化 invalid_request 更具体。
+    expect(result.code).toBe('unpaired_tool_calls')
+    expect(result.message).not.toContain('原因未知')
+    expect(result.details?.some((detail) => detail.includes('上游原文:'))).toBe(true)
+    expect(result.details?.some((detail) => detail.includes('原因定位: Invalid request: tool_call_id  is not found'))).toBe(true)
+    expect(result.details?.join('\n')).toContain('tool_call_id  is not found')
+    expect(result.details?.some((detail) => detail.includes('上游未给出字段级原因'))).toBe(false)
+    expect(result.originalError).toBe(text)
+  })
+
   test('Given #4 分组停用且原文带 API Key When 映射 Then 文案与诊断详情都不暴露密钥', () => {
     const result = mapAgentErrorToTypedError('provider_error', '403: API Key sk-live-9f8e7d6c5b4a 所属分组已停用', '')
 

@@ -8,6 +8,7 @@ import {
   isModelNotFoundError,
   classifyUpstreamError,
   extractUpstreamErrorType,
+  extractUpstreamInvalidRequestDetail,
   extractDeniedGroupName,
   extractNoChannelTarget,
   extractRequestIdFromText,
@@ -348,5 +349,18 @@ describe('上游错误类型与目标提取（#1–#10）', () => {
     expect(isModelNotFoundError('Model not found: gemini-4-argon')).toBe(true)
     expect(isModelNotFoundError('529 overloaded')).toBe(false)
     expect(isModelNotFoundError()).toBe(false)
+  })
+
+  test('Given #47 上游错误体带具体 message 与 param When 提取 Then 返回 message 原文', () => {
+    const text =
+      'API error (400): {"message":"Invalid request: tool_call_id  is not found","type":"invalid_request_error","param":"tool_call_id","code":"invalid_request_error"}'
+    expect(extractUpstreamInvalidRequestDetail(text)).toBe('Invalid request: tool_call_id  is not found')
+  })
+
+  test('Given 上游只给泛化 Invalid request Error When 提取 Then 返回 undefined（不编造）', () => {
+    expect(extractUpstreamInvalidRequestDetail(
+      '400: {"error":{"message":"Invalid request Error","type":"invalid_request_error"}}',
+    )).toBeUndefined()
+    expect(extractUpstreamInvalidRequestDetail()).toBeUndefined()
   })
 })

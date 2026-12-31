@@ -163,6 +163,39 @@ export function normalizeOpenAIBaseUrlForSdk(baseUrl: string): string {
 }
 
 /**
+ * 将 Kimi 的 Anthropic 协议根路径还原为 OpenAI 协议根路径。
+ *
+ * 仅把大小写不敏感的 `/anthropic` 或 `/anthropic/v1` 还原为 `/v1`；
+ * `/anthropic/v2` 等非默认版本路径保持原样，不强行改写到 `/v1`。
+ */
+function rewriteKimiOpenAIPathname(pathname: string): string {
+  const cleaned = pathname.replace(/\/+$/, '')
+  if (/\/anthropic(?:\/v1)?$/i.test(cleaned)) {
+    return `${cleaned.replace(/\/anthropic(?:\/v1)?$/i, '')}/v1`
+  }
+  return /\/v\d+$/i.test(cleaned) ? cleaned : `${cleaned}/v1`
+}
+
+/**
+ * 规范化 Kimi 的 OpenAI 兼容 Base URL（供 OpenAI 适配器与 Pi runtime 共用）。
+ *
+ * 使用 URL 解析路径，避免把查询串拼进路径中间；SDK baseUrl 不携带 query/hash。
+ */
+export function normalizeKimiOpenAIBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim()
+  try {
+    const parsed = new URL(trimmed)
+    parsed.pathname = rewriteKimiOpenAIPathname(parsed.pathname)
+    parsed.search = ''
+    parsed.hash = ''
+    return trimTrailingUrlPathSlash(parsed.toString())
+  } catch {
+    const pathPart = trimmed.split(/[?#]/, 1)[0] ?? ''
+    return rewriteKimiOpenAIPathname(pathPart)
+  }
+}
+
+/**
  * 解析 OpenAI Chat Completions 请求地址。
  *
  * OpenAI 兼容格式（custom）要求用户直接填写完整请求端点。
@@ -172,11 +205,12 @@ export function normalizeOpenAIBaseUrlForSdk(baseUrl: string): string {
  * - 自行拼接 /chat/completions  防止有直接从大模型官网拷贝的baseurl 里没有/chat/completions后缀 增加容错性
  */
 export function resolveOpenAIChatCompletionsUrl(baseUrl: string, provider: ProviderType = 'openai'): string {
-  // if (provider === 'custom') {
-  //   return trimTrailingUrlPathSlash(baseUrl)
-  // }
   if (hasPathSuffix(baseUrl, '/chat/completions')) {
     return trimTrailingUrlPathSlash(baseUrl)
+  }
+  // Kimi K3.2 Flash 只走 OpenAI 兼容端点：渠道里保存的 Anthropic 协议根需要还原成 /v1
+  if (provider === 'kimi-api') {
+    return `${normalizeKimiOpenAIBaseUrl(baseUrl)}/chat/completions`
   }
   return `${normalizeBaseUrl(baseUrl)}/chat/completions`
 }

@@ -19,6 +19,7 @@ import {
   classifyUpstreamError,
   extractRequestIdFromText,
   extractUpstreamErrorType,
+  extractUpstreamInvalidRequestDetail,
   extractDeniedGroupName,
   extractNoChannelTarget,
   GATEWAY_BACKOFF_INITIAL_MS,
@@ -335,28 +336,37 @@ function buildUpstreamRejectionError(
       break
     }
     case 'unpaired_tool_calls': {
-      // #9：历史消息里 tool_use 没有配对 toolResult，上游直接 400
+      // #9 / #47：历史消息里 tool_use 没有配对 toolResult，或 toolResult 找不到对应 tool_call。
+      const detail = extractUpstreamInvalidRequestDetail(detailedMessage, originalError)
       code = 'unpaired_tool_calls'
       title = '工具调用缺少配对响应'
-      message = '历史消息中的工具调用缺少对应的工具结果，上游拒绝处理该请求；请压缩上下文或开启新会话后重试'
+      message = detail
+        ? `${statusPrefix}历史消息中的工具调用与工具结果无法配对：${sanitizeUpstreamText(detail)}；请压缩上下文或开启新会话后重试`
+        : '历史消息中的工具调用缺少对应的工具结果，上游拒绝处理该请求；请压缩上下文或开启新会话后重试'
       actions = [
         { key: 'c', label: '压缩上下文', action: 'compact' },
         { key: 'n', label: '在新对话继续', action: 'retry_in_new_session' },
       ]
       extraLines.push('缺失原因: 会话历史中存在未配对（没有 toolResult）的 tool_use')
       extraLines.push('重试策略: 原样重试无效——必须先修复历史消息配对关系')
+      if (detail) extraLines.push(`原因定位: ${sanitizeUpstreamText(detail)}`)
       break
     }
     case 'upstream_invalid_request': {
-      // #10：上游只回泛化的 invalid_request_error，未指出字段
+      // #10 / #47：上游给了具体 message / param 时原文透传；没给才说「原因未知」。
+      const detail = extractUpstreamInvalidRequestDetail(detailedMessage, originalError)
       code = 'upstream_invalid_request'
       title = '请求被上游判为无效'
-      message = `${statusPrefix}上游判定该请求无效，但未指出具体字段或约束（原因未知），请重试或改选模型`
+      message = detail
+        ? `${statusPrefix}上游判定该请求无效：${sanitizeUpstreamText(detail)}`
+        : `${statusPrefix}上游判定该请求无效，但未指出具体字段或约束（原因未知），请重试或改选模型`
       actions = [
         { key: 'r', label: '重试', action: 'retry' },
         { key: 'm', label: '重新选择模型', action: 'select_model' },
       ]
-      extraLines.push('原因定位: 上游未给出字段级原因，客户端不做推断')
+      extraLines.push(detail
+        ? `原因定位: ${sanitizeUpstreamText(detail)}`
+        : '原因定位: 上游未给出字段级原因，客户端不做推断')
       break
     }
     case 'upstream_rejected_unknown': {

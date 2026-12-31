@@ -50,7 +50,7 @@ export interface ReasoningEncoding {
 }
 
 export interface ReasoningProfile {
-  id: 'deepseek-v4-flash' | 'deepseek-flash' | 'deepseek-v4-pro' | 'kimi-k3' | 'glm-5.2' | 'glm-5.3' | 'openai-reasoning-standard' | 'openai-reasoning-max' | 'openai-reasoning-astra' | 'openai-reasoning-sol-luna'
+  id: 'deepseek-v4-flash' | 'deepseek-flash' | 'deepseek-v4-pro' | 'kimi-k3' | 'kimi-k3.2-flash' | 'glm-5.2' | 'glm-5.3' | 'openai-reasoning-standard' | 'openai-reasoning-max' | 'openai-reasoning-astra' | 'openai-reasoning-sol-luna'
   levels: readonly AgentThinkingLevel[]
   defaultLevel: AgentThinkingLevel
   normalize(level: AgentThinkingLevel | undefined): AgentThinkingLevel
@@ -86,6 +86,30 @@ export interface ResolveReasoningProfileInput {
 
 const DEEPSEEK_V4_LEVELS = ['off', 'low', 'high', 'xhigh', 'max'] as const satisfies readonly AgentThinkingLevel[]
 const K3_LEVELS = ['off', 'low', 'high', 'max'] as const satisfies readonly AgentThinkingLevel[]
+/** Kimi K3.2 Flash 始终开启思考，官方只有 low/medium/high/xhigh/max 五档，无 off。 */
+const KIMI_K32_FLASH_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const satisfies readonly AgentThinkingLevel[]
+
+const K3_EFFORT_MAP: ReasoningEffortMap = {
+  minimal: 'low',
+  low: 'low',
+  medium: 'high',
+  high: 'high',
+  xhigh: 'max',
+  max: 'max',
+}
+
+/** 产品档位与官方五档一一对应；off/minimal 归一到最低的 low，不暴露 off。 */
+const KIMI_K32_FLASH_EFFORT_MAP: ReasoningEffortMap = {
+  // 官方始终开启思考，没有 off 档；置 null 让 Pi 不暴露 off，也不在未选档时发任何值。
+  off: null,
+  minimal: 'low',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  max: 'max',
+}
+
 const GLM_52_LEVELS = ['off', 'high', 'max'] as const satisfies readonly AgentThinkingLevel[]
 const GLM_53_LEVELS = ['low', 'high', 'max'] as const satisfies readonly AgentThinkingLevel[]
 /**
@@ -115,15 +139,6 @@ const DEEPSEEK_V4_PRO_EFFORT_MAP: ReasoningEffortMap = {
   minimal: null,
   low: 'high',
   medium: null,
-  high: 'high',
-  xhigh: 'max',
-  max: 'max',
-}
-
-const K3_EFFORT_MAP: ReasoningEffortMap = {
-  minimal: 'low',
-  low: 'low',
-  medium: 'high',
   high: 'high',
   xhigh: 'max',
   max: 'max',
@@ -191,6 +206,26 @@ function normalizeK3Level(level: AgentThinkingLevel | undefined): AgentThinkingL
     case 'xhigh':
     case 'max':
       return 'max'
+    default:
+      return 'high'
+  }
+}
+
+function normalizeKimiK32FlashLevel(level: AgentThinkingLevel | undefined): AgentThinkingLevel {
+  switch (level) {
+    case 'off':
+    case 'minimal':
+    case 'low':
+      return 'low'
+    case 'medium':
+      return 'medium'
+    case 'high':
+      return 'high'
+    case 'xhigh':
+      return 'xhigh'
+    case 'max':
+      return 'max'
+    // 官方默认 max，但官方同时建议日常显式设 low/medium/high；默认取 high 避免意外烧满预算。
     default:
       return 'high'
   }
@@ -271,6 +306,16 @@ const K3_PROFILE: ReasoningProfile = {
   },
 }
 
+const KIMI_K32_FLASH_PROFILE: ReasoningProfile = {
+  id: 'kimi-k3.2-flash',
+  levels: KIMI_K32_FLASH_LEVELS,
+  defaultLevel: 'high',
+  normalize: normalizeKimiK32FlashLevel,
+  encodings: {
+    'openai-completions': { kind: 'openai-reasoning-effort', effortMap: KIMI_K32_FLASH_EFFORT_MAP },
+  },
+}
+
 const GLM_53_PROFILE: ReasoningProfile = {
   id: 'glm-5.3',
   levels: GLM_53_LEVELS,
@@ -343,6 +388,7 @@ export const REASONING_PROFILES: readonly ReasoningProfile[] = [
   DEEPSEEK_FLASH_PROFILE,
   DEEPSEEK_V4_PRO_PROFILE,
   K3_PROFILE,
+  KIMI_K32_FLASH_PROFILE,
   GLM_52_PROFILE,
   GLM_53_PROFILE,
   OPENAI_STANDARD_PROFILE,
@@ -371,6 +417,9 @@ export function resolveReasoningProfile(input: ResolveReasoningProfileInput): Re
       ? DEEPSEEK_V4_FLASH_PROFILE
       : /^deepseek-v4-pro(?:-|$)/.test(modelId)
         ? DEEPSEEK_V4_PRO_PROFILE
+      // K3.2 Flash 必须先于 K3 判定：K3 分支是精确锚定，不会误伤旧 ID。
+      : modelId === 'kimi-k3.2-flash'
+        ? KIMI_K32_FLASH_PROFILE
       : /^(?:k3(?:-256k)?|kimi-k3)$/.test(modelId)
         ? K3_PROFILE
         : modelId === 'glm-5.3' || modelId === 'glm-5.3-flash' || modelId === 'glm-5.3-flashx'

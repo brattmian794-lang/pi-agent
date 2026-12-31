@@ -70,6 +70,8 @@ const ONE_MILLION_CONTEXT_RULES = {
   minimax: ['minimax-m3'],
   // Kimi
   kimi: ['k3'],
+  // Kimi K3.2 Flash 官方为 1M 上下文；用精确 ID 规则避免子串误伤未来 ID。
+  'kimi-k3.2-flash': ['kimi-k3.2-flash'],
   // 通义千问
   qwen: [
     'qwen3.8',
@@ -86,6 +88,7 @@ const ONE_MILLION_CONTEXT_DISPLAY_RULES = Object.values(ONE_MILLION_CONTEXT_RULE
 const EXACT_CONTEXT_RULES = new Set([
   'k3',
   'kimi-k3',
+  'kimi-k3.2-flash',
   // MiMo 全系列用精确匹配，避免子串误伤未来 ID（如 mimo-v2.50 / mimo-v2.60）。
   'mimo-v2.5',
   'mimo-v2.5-pro',
@@ -101,6 +104,14 @@ export const MIMO_V26_MODEL_IDS = ['mimo-v2.6-pro', 'mimo-v2.6-flash', 'mimo-v2.
 export function isMimoV26Model(modelId: string | undefined): boolean {
   if (!modelId) return false
   return (MIMO_V26_MODEL_IDS as readonly string[]).includes(modelId.trim().toLowerCase())
+}
+
+/** Kimi K3.2 Flash 的官方精确模型 ID，供 Pi runtime 等跨包复用。 */
+export const KIMI_K32_FLASH_MODEL_ID = 'kimi-k3.2-flash'
+
+/** 判断是否为 Kimi K3.2 Flash（精确匹配，避免 startsWith 误伤未来 ID）。 */
+export function isKimiK32FlashModel(modelId: string | undefined): boolean {
+  return modelId?.trim().toLowerCase() === KIMI_K32_FLASH_MODEL_ID
 }
 
 function matchesContextRule(model: string, pattern: string): boolean {

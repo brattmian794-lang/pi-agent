@@ -17,10 +17,11 @@ import type { WebContents } from 'electron'
 import { CHAT_IPC_CHANNELS } from '@proma/shared'
 import type { ChatSendInput, ChatMessage, GenerateTitleInput, FileAttachment, ChatToolActivity } from '@proma/shared'
 import {
-  getAdapter,
+  getAdapterForModel,
   streamSSE,
   fetchTitleWithDiagnostics,
 } from '@proma/core'
+import { resolveChatStreamAdapter } from './chat-model-adapter'
 import type { ImageAttachmentData, ContinuationMessage } from '@proma/core'
 import { listChannels, resolveChannelRuntimeApiKey } from './channel-manager'
 import { appendMessage, updateConversationMeta, getConversationMessages } from './conversation-manager'
@@ -268,8 +269,8 @@ export async function sendMessage(
   const accumulatedGeneratedAttachments: FileAttachment[] = []
 
   try {
-    // 7. 获取适配器
-    const adapter = getAdapter(channel.provider)
+    // 7. 按模型获取适配器（Kimi K3.2 Flash 走 OpenAI Chat Completions），工具续接复用同一实例
+    const adapter = resolveChatStreamAdapter(channel.provider, modelId)
 
     // 8. 从工具注册表获取启用的工具
     const { tools, systemPromptAppend } = getEnabledTools(enabledToolIds)
@@ -619,7 +620,7 @@ export async function generateTitle(input: GenerateTitleInput): Promise<string |
   }
 
   try {
-    const adapter = getAdapter(channel.provider)
+    const adapter = getAdapterForModel(channel.provider, modelId)
     const request = adapter.buildTitleRequest({
       baseUrl: channel.baseUrl,
       apiKey,

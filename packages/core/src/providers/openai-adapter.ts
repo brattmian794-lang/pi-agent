@@ -11,6 +11,7 @@
  */
 
 import type { ProviderType } from '@proma/shared'
+import { isKimiK32FlashModel } from '@proma/shared'
 import type {
   ProviderAdapter,
   ProviderRequest,
@@ -160,10 +161,12 @@ function toOpenAITools(tools: ToolDefinition[]): Array<Record<string, unknown>> 
 function appendContinuationMessages(
   messages: OpenAIMessage[],
   continuationMessages: ContinuationMessage[],
+  requireReasoningContent = false,
 ): void {
   for (const contMsg of continuationMessages) {
     if (contMsg.role === 'assistant') {
-      messages.push({
+      // 官方要求原样回传完整 assistant message（含 reasoning_content），不能只保留 content
+      const assistantMessage: OpenAIMessage = {
         role: 'assistant',
         content: contMsg.content || null,
         tool_calls: contMsg.toolCalls.map((tc) => ({
@@ -171,7 +174,14 @@ function appendContinuationMessages(
           type: 'function' as const,
           function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
         })),
-      })
+      }
+      if (requireReasoningContent) {
+        // Kimi K3.2 Flash 多轮工具回放必须携带 reasoning_content 键；无思考文本时传空串，空白串原样保留。
+        assistantMessage.reasoning_content = contMsg.reasoning ?? ''
+      } else if (typeof contMsg.reasoning === 'string' && contMsg.reasoning.length > 0) {
+        assistantMessage.reasoning_content = contMsg.reasoning
+      }
+      messages.push(assistantMessage)
     } else if (contMsg.role === 'tool') {
       for (const result of contMsg.results) {
         messages.push({
@@ -210,7 +220,7 @@ export class OpenAIAdapter implements ProviderAdapter {
 
     // 工具续接消息
     if (input.continuationMessages && input.continuationMessages.length > 0) {
-      appendContinuationMessages(messages, input.continuationMessages)
+      appendContinuationMessages(messages, input.continuationMessages, isKimiK32FlashModel(input.modelId))
     }
 
     return {
@@ -276,6 +286,8 @@ export class OpenAIAdapter implements ProviderAdapter {
     const url = resolveOpenAIChatCompletionsUrl(input.baseUrl, this.providerType)
     // 统一设置 512 tokens 解决兼容open ai 供应商 自动重命名收到空标题问题。
     const maxTokens = 512
+    // Kimi K3.2 Flash 的输出上限字段是 max_completion_tokens，不接受 max_tokens
+    const maxTokensField = isKimiK32FlashModel(input.modelId) ? 'max_completion_tokens' : 'max_tokens'
 
     return {
       url,
@@ -286,7 +298,7 @@ export class OpenAIAdapter implements ProviderAdapter {
       body: JSON.stringify({
         model: input.modelId,
         messages: [{ role: 'user', content: input.prompt }],
-        max_tokens: maxTokens,
+        [maxTokensField]: maxTokens,
       }),
     }
   }

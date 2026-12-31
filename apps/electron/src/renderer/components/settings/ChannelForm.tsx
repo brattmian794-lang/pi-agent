@@ -36,6 +36,7 @@ import {
   parseCodexCredentials,
   parseGithubCopilotCredentials,
   parseXaiCredentials,
+  isKimiK32FlashModel,
 } from '@proma/shared'
 import type {
   Channel,
@@ -55,6 +56,11 @@ import {
   resolveOpenAIResponsesUrl,
 } from '@proma/core'
 import { getProviderLogo } from '@/lib/model-logo'
+import {
+  KIMI_API_PRESET_MODELS,
+  createKimiApiPresetModels,
+  resolveKimiApiTestModelId,
+} from '../../../shared/kimi-presets'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   AlertDialog,
@@ -85,9 +91,9 @@ interface ChannelFormProps {
 const PROVIDER_OPTIONS: ProviderType[] = ['anthropic', 'anthropic-compatible', 'openai', 'openai-responses', 'openai-codex', 'github-copilot', 'xai', 'deepseek', 'google', 'kimi-api', 'kimi-coding', 'zhipu', 'zhipu-coding', 'zhipu-coding-team', 'doubao-api', 'minimax', 'qwen', 'qwen-token-plan', 'xiaomi', 'xiaomi-token-plan', 'custom']
 
 /** 需要用 messages 端点测试的供应商预设模型 */
-const PROVIDER_TEST_MODEL_PRESETS: Partial<Record<ProviderType, string[]>> = {
+export const PROVIDER_TEST_MODEL_PRESETS: Partial<Record<ProviderType, string[]>> = {
   deepseek: ['deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-flash', 'deepseek-v4-flash-vision-exp'],
-  'kimi-api': ['kimi-k3', 'kimi-k2.6'],
+  'kimi-api': KIMI_API_PRESET_MODELS.map((model) => model.id),
   xiaomi: ['mimo-v2.6-pro', 'mimo-v2.6-flash', 'mimo-v2.6-pro-ultraspeed'],
   'xiaomi-token-plan': ['mimo-v2.6-pro', 'mimo-v2.6-flash', 'mimo-v2.6-pro-ultraspeed'],
   'qwen-token-plan': ['qwen3.8-max-preview', 'qwen3.7-max', 'qwen3.7-flash', 'qwen3.6-flash'],
@@ -100,7 +106,8 @@ const PROVIDER_SELECT_OPTIONS = PROVIDER_OPTIONS.map((p) => ({
   icon: getProviderLogo(p),
 }))
 
-function resolveDirectTestModelId(provider: ProviderType, models: ChannelModel[]): string | undefined {
+export function resolveDirectTestModelId(provider: ProviderType, models: ChannelModel[]): string | undefined {
+  if (provider === 'kimi-api') return resolveKimiApiTestModelId(undefined, models)
   if (!PROVIDER_TEST_MODEL_PRESETS[provider]) return undefined
   const configuredModelId = models.find((model) => model.enabled)?.id ?? models[0]?.id
   if (configuredModelId) return configuredModelId
@@ -128,7 +135,10 @@ const ANTHROPIC_PROTOCOL_PROVIDERS: ReadonlySet<ProviderType> = new Set<Provider
  *
  * 与运行时 channel-manager / ProviderAdapter 的端点解析逻辑保持一致。
  */
-function buildPreviewUrl(baseUrl: string, provider: ProviderType): string {
+export function buildPreviewUrl(baseUrl: string, provider: ProviderType, modelId?: string): string {
+  if (provider === 'kimi-api' && isKimiK32FlashModel(modelId)) {
+    return resolveOpenAIChatCompletionsUrl(baseUrl, 'kimi-api')
+  }
   if (ANTHROPIC_PROTOCOL_PROVIDERS.has(provider)) {
     return resolveAnthropicMessagesUrl(baseUrl, provider)
   }
@@ -429,10 +439,7 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
           { id: 'deepseek-v4-flash-vision-exp', name: 'DeepSeek V4 Flash Vision Exp', enabled: true },
         ])
       } else if (p === 'kimi-api') {
-        setModels([
-          { id: 'kimi-k3', name: 'Kimi K3', enabled: true },
-          { id: 'kimi-k2.6', name: 'Kimi K2.6', enabled: true },
-        ])
+        setModels(createKimiApiPresetModels())
       } else if (p === 'kimi-coding') {
         setModels([
           { id: 'k3', name: 'Kimi K3', enabled: true },
@@ -1003,7 +1010,7 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
               onChange={setBaseUrl}
               onBlur={handleBaseUrlBlur}
               placeholder={getUrlInputPlaceholder(provider)}
-              description={baseUrl.trim() ? `预览：${buildPreviewUrl(baseUrl, provider)}` : undefined}
+              description={baseUrl.trim() ? `预览：${buildPreviewUrl(baseUrl, provider, resolveDirectTestModelId(provider, models))}` : undefined}
             />
           )}
           {/* API Key + 测试连接同行 */}

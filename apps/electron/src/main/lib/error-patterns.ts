@@ -218,9 +218,14 @@ export const MODEL_REJECTED_REQUEST_PATTERN =
 export const CONTENT_FILTERED_PATTERN =
   /content[_\s-]?filter|content[_\s-]?policy[_\s-]?violation|blocked\s+by\s+(?:the\s+)?safety|safety\s+(?:policy|filter)|内容(?:被)?(?:安全策略|过滤)/i
 
-/** #9 历史消息中工具调用缺少配对响应（HTTP 400） */
+/** #9 历史消息中工具调用缺少配对响应（HTTP 400）
+ * 上游对这种残缺序列的两种拒绝原文都归到这里：
+ * - `must be followed by tool messages responding to each 'tool_call_id'`（缺 toolResult）；
+ * - `Invalid request: tool_call_id ... is not found`（toolResult 找不到对应 tool_call，#47）。
+ * 第二条必须在 `invalid_request_error` 之前命中，否则会被泛化成「原因未知」。
+ */
 export const UNPAIRED_TOOL_CALLS_PATTERN =
-  /must\s+be\s+followed\s+by\s+tool\s+messages|responding\s+to\s+each\s+['"]?tool_call_id|tool_calls['"]?[^\n]{0,40}must\s+be\s+followed|未配对|缺少对应(?:的)?工具(?:调用)?(?:响应|结果)/i
+  /must\s+be\s+followed\s+by\s+tool\s+messages|responding\s+to\s+each\s+['"]?tool_call_id|tool_calls['"]?[^\n]{0,40}must\s+be\s+followed|tool_call_id\b[^\n]{0,120}\bis\s+not\s+found|未配对|缺少对应(?:的)?工具(?:调用)?(?:响应|结果)/i
 
 /**
  * #10 上游只回泛化的 `invalid_request_error` / `Invalid request Error`，未指出具体字段。
@@ -229,6 +234,32 @@ export const UNPAIRED_TOOL_CALLS_PATTERN =
  * 类型，先命中更具体的类别才能避免退化成「原因未知」。
  */
 export const UPSTREAM_INVALID_REQUEST_PATTERN = /invalid_request_error|invalid\s+request\s+error/i
+
+/**
+ * #47：上游错误体里具体的字段级原因。
+ *
+ * 只提取上游**显式写出**的 `message` / `param`，不补全、不推断。
+ * `message` 为泛化的 `Invalid request` / `Invalid request Error` 时视为未提供具体原因。
+ */
+export const UPSTREAM_INVALID_REQUEST_DETAIL_PATTERN =
+  /"(?:message|param)"\s*:\s*"((?:[^"\\]|\\.)*)"/gi
+
+const GENERIC_INVALID_REQUEST_MESSAGE = /^invalid\s+request(?:\s+error)?$/i
+
+/** 从上游错误体提取具体的 message / param；没有具体原因时返回 undefined。 */
+export function extractUpstreamInvalidRequestDetail(...messages: Array<string | undefined>): string | undefined {
+  for (const message of messages) {
+    if (!message) continue
+    for (const match of message.matchAll(UPSTREAM_INVALID_REQUEST_DETAIL_PATTERN)) {
+      const raw = match[1]
+      if (!raw) continue
+      const value = raw.replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim()
+      if (!value || GENERIC_INVALID_REQUEST_MESSAGE.test(value)) continue
+      return value
+    }
+  }
+  return undefined
+}
 
 /** #1 上游只回 "Upstream rejected the request"，没有给出任何拒绝原因 */
 export const UPSTREAM_REJECTED_PATTERN = /upstream\s+rejected\s+the\s+request|upstream\s+reject(?:ed|ion)|上游拒绝/i

@@ -6,6 +6,7 @@
  */
 
 import type { ProviderType } from '@proma/shared'
+import { isKimiK32FlashModel } from '@proma/shared'
 import type { ProviderAdapter } from './types.ts'
 import { AnthropicAdapter } from './anthropic-adapter.ts'
 import { OpenAIAdapter } from './openai-adapter.ts'
@@ -62,4 +63,21 @@ export function getAdapter(provider: ProviderType): ProviderAdapter {
     throw new Error(`不支持的供应商: ${provider}`)
   }
   return adapter
+}
+
+/** Kimi K3.2 Flash 专用的 OpenAI 兼容适配器（模块级单例，避免每次 new） */
+let kimiK32FlashOpenAIAdapter: ProviderAdapter | null = null
+
+/**
+ * 按模型选择适配器
+ *
+ * kimi-api 渠道默认走 Anthropic 协议，但 Kimi K3.2 Flash 只支持 OpenAI 兼容
+ * Chat Completions，因此该模型需要切到 OpenAIAdapter；其余情况与 getAdapter 完全一致。
+ */
+export function getAdapterForModel(provider: ProviderType, modelId: string | undefined): ProviderAdapter {
+  if (provider === 'kimi-api' && isKimiK32FlashModel(modelId)) {
+    kimiK32FlashOpenAIAdapter ??= new OpenAIAdapter('kimi-api')
+    return kimiK32FlashOpenAIAdapter
+  }
+  return getAdapter(provider)
 }

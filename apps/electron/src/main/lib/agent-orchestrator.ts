@@ -56,7 +56,7 @@ import { isSessionNotFoundError } from './error-patterns'
 import { AgentEventBus } from './agent-event-bus'
 import { isStaleActiveQueueError } from './agent-queue-routing'
 import { decryptApiKey, getChannelById, listChannels, persistCodexOAuthCredentials, persistGithubCopilotOAuthCredentials, persistXaiOAuthCredentials, resolveChannelRuntimeApiKey, resolveCodexOAuthCredentials, resolveGithubCopilotOAuthCredentials, resolveXaiOAuthCredentials } from './channel-manager'
-import { getAdapter, fetchTitleWithDiagnostics } from '@proma/core'
+import { getAdapterForModel, fetchTitleWithDiagnostics } from '@proma/core'
 import pkg from '../../../package.json' with { type: 'json' }
 import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
@@ -398,7 +398,7 @@ export class AgentOrchestrator {
 
     try {
       const apiKey = await resolveChannelRuntimeApiKey(channelId)
-      const providerAdapter = getAdapter(channel.provider)
+      const providerAdapter = getAdapterForModel(channel.provider, modelId)
       const request = providerAdapter.buildTitleRequest({
         baseUrl: channel.baseUrl,
         apiKey,

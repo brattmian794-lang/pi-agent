@@ -295,4 +295,17 @@ describe('发送前工具调用配对校验（#9）', () => {
     expect(findUnpairedToolCalls([])).toEqual([])
     expect(findUnpairedToolCalls([{ role: 'assistant', content: [{ type: 'text', text: '你好' }] }])).toEqual([])
   })
+
+  it('#47 aborted/error 的 assistant 会被上游丢弃：其 toolCall 不计为未配对', () => {
+    // 语义变化：stopReason 为 aborted/error 的 assistant 整条不会发给上游
+    // （pi-ai transformMessages 第二遍直接 continue），因此缺 toolResult 也不阻断。
+    const messages = [
+      { ...assistantToolCall('call_aborted', 'Bash'), stopReason: 'aborted' },
+      { ...assistantToolCall('call_failed', 'Grep'), stopReason: 'error' },
+      assistantToolCall('call_live', 'Read'),
+      toolResult('call_live', 'Read'),
+    ]
+
+    expect(findUnpairedToolCalls(messages)).toEqual([])
+  })
 })

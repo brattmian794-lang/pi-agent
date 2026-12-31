@@ -9,7 +9,7 @@ import { basename, extname, isAbsolute, relative, resolve } from 'node:path'
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
 import sharp from 'sharp'
 import type { FileAttachment } from '@proma/shared'
-import { getAdapter, streamSSE, type ImageAttachmentData } from '@proma/core'
+import { getAdapterForModel, streamSSE, type ImageAttachmentData } from '@proma/core'
 import { getChannelById, resolveChannelRuntimeApiKey } from './channel-manager'
 import { getSettings } from './settings-service'
 import { getFetchFn } from './proxy-fetch'
@@ -194,7 +194,7 @@ export async function inspectImageWithVisionRelay(input: InspectImageInput): Pro
   }
 
   try {
-    getAdapter(route.adapterProvider)
+    getAdapterForModel(route.adapterProvider, configured.modelId)
   } catch {
     return failure('VISION_ROUTE_UNAVAILABLE', '所选渠道不支持视觉助手请求，请选择 API 渠道而非订阅登录渠道。')
   }
@@ -218,7 +218,7 @@ export async function inspectImageWithVisionRelay(input: InspectImageInput): Pro
       mediaType: image.mediaType,
       data: image.data.toString('base64'),
     }]
-    const adapter = getAdapter(route.adapterProvider)
+    const adapter = getAdapterForModel(route.adapterProvider, configured.modelId)
     const request = adapter.buildStreamRequest({
       baseUrl: route.baseUrl ?? channel.baseUrl,
       apiKey,

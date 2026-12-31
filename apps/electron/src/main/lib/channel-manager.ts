@@ -59,6 +59,8 @@ import {
   resolveOpenAIModelsUrl,
 } from '@proma/core'
 import { normalizeHttpResponse, normalizeRequestError } from './channel-test-error'
+import { buildKimiConnectionTestRequest } from './channel-test-kimi'
+import { createKimiApiPresetModels, resolveKimiApiTestModelId } from '../../shared/kimi-presets'
 import { writeJsonFileAtomic } from './safe-file'
 import pkg from '../../../package.json' with { type: 'json' }
 
@@ -82,10 +84,7 @@ const DEEPSEEK_PRESET_MODELS: ChannelModel[] = [
   { id: 'deepseek-flash', name: 'DeepSeek Flash', enabled: true },
   { id: 'deepseek-v4-flash-vision-exp', name: 'DeepSeek V4 Flash Vision Exp', enabled: true },
 ]
-const KIMI_PRESET_MODELS: ChannelModel[] = [
-  { id: 'kimi-k3', name: 'Kimi K3', enabled: true },
-  { id: 'kimi-k2.6', name: 'Kimi K2.6', enabled: true },
-]
+const KIMI_PRESET_MODELS: ChannelModel[] = createKimiApiPresetModels()
 const XIAOMI_PRESET_MODELS: ChannelModel[] = [
   { id: 'mimo-v2.6-pro', name: 'MiMo V2.6 Pro', enabled: true },
   { id: 'mimo-v2.6-flash', name: 'MiMo V2.6 Flash', enabled: true },
@@ -198,6 +197,15 @@ const PRESET_MODEL_CANDIDATE_UPDATES: readonly {
       ],
     },
   },
+  {
+    // Kimi K3.2 Flash（1M 上下文）只以候选形式补充，避免重新加入用户已删除的候选。
+    id: 'kimi-k3-2-flash-v1',
+    candidates: {
+      'kimi-api': [
+        { id: 'kimi-k3.2-flash', name: 'Kimi K3.2 Flash', enabled: false },
+      ],
+    },
+  },
 ]
 
 /**
@@ -235,9 +243,7 @@ function resolveDeepSeekTestModelId(modelId?: string, models?: ChannelModel[]): 
 }
 
 function resolveKimiTestModelId(modelId?: string, models?: ChannelModel[]): string {
-  const explicitModelId = modelId?.trim()
-  if (explicitModelId) return explicitModelId
-  return resolveFirstTestModelId(models) ?? KIMI_PRESET_MODELS[0]!.id
+  return resolveKimiApiTestModelId(modelId, models)
 }
 
 function resolveXiaomiTestModelId(modelId?: string, models?: ChannelModel[]): string {
@@ -991,7 +997,7 @@ async function testDeepSeekMessages(
 }
 
 /**
- * Kimi API 的连接测试使用 Anthropic messages 端点和第一个可用模型。
+ * Kimi API 的连接测试：K3.2 Flash 走 OpenAI 兼容端点，其余模型仍走 Anthropic messages 端点。
  */
 async function testKimiMessages(
   baseUrl: string,
@@ -999,24 +1005,9 @@ async function testKimiMessages(
   modelId: string,
   proxyUrl?: string,
 ): Promise<ChannelTestResult> {
-  const url = resolveAnthropicMessagesUrl(baseUrl, 'kimi-api')
   const fetchFn = getFetchFn(proxyUrl)
-
-  const response = await fetchFn(url, withTimeout({
-    method: 'POST',
-    headers: {
-      'anthropic-version': '2023-06-01',
-      'content-type': 'application/json',
-      'x-api-key': apiKey,
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: modelId,
-      max_tokens: 8,
-      messages: [{ role: 'user', content: 'ping' }],
-    }),
-  }))
-
+  const request = buildKimiConnectionTestRequest(baseUrl, apiKey, modelId)
+  const response = await fetchFn(request.url, withTimeout(request.init))
   return normalizeHttpResponse(response)
 }
 
